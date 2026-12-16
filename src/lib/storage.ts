@@ -1,13 +1,31 @@
 import { PresignedUploadResponse } from '../types/index';
 
+const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp'] as const;
+
+/**
+ * Normalizes mobile browser MIME types (e.g. 'image/jpg' or empty string from Android/WebView pickers)
+ * into a canonical MIME accepted by both the client preview and server upload endpoint.
+ */
+export function resolveImageMimeType(file: File): string {
+  const rawType = (file.type || '').toLowerCase().trim();
+  if (rawType === 'image/jpg' || rawType === 'image/pjpeg') return 'image/jpeg';
+  if ((ALLOWED_IMAGE_MIMES as readonly string[]).includes(rawType)) return rawType;
+
+  const ext = file.name.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  return rawType;
+}
+
 export async function uploadFileToR2(
   file: File,
   folder: 'proofs' | 'portfolios' | 'photos' = 'proofs',
   onProgress?: (percent: number) => void
 ): Promise<string> {
-  // 1. Client-side preliminary validation
-  const allowedMimes = ['image/jpeg', 'image/png', 'image/webp'];
-  if (!allowedMimes.includes(file.type)) {
+  // 1. Client-side preliminary validation & mobile MIME normalization
+  const cleanMime = resolveImageMimeType(file);
+  if (!(ALLOWED_IMAGE_MIMES as readonly string[]).includes(cleanMime)) {
     throw new Error('Invalid file type. Only JPG, PNG, and WebP images are accepted.');
   }
 
@@ -20,8 +38,8 @@ export async function uploadFileToR2(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      fileName: file.name,
-      mimeType: file.type,
+      fileName: file.name || `upload.${cleanMime.split('/')[1] || 'jpg'}`,
+      mimeType: cleanMime,
       fileSizeBytes: file.size,
       folder,
     }),
@@ -44,7 +62,7 @@ export async function uploadFileToR2(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('PUT', upload_url, true);
-    xhr.setRequestHeader('Content-Type', file.type);
+    xhr.setRequestHeader('Content-Type', cleanMime);
 
     if (xhr.upload && onProgress) {
       xhr.upload.onprogress = (event) => {

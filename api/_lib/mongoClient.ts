@@ -53,7 +53,7 @@ export async function getMongoConnection(): Promise<MongoConnection | null> {
         maxPoolSize: 10,
         minPoolSize: 1,
         maxIdleTimeMS: 30000,
-        serverSelectionTimeoutMS: 5000,
+        serverSelectionTimeoutMS: 10000,
       });
       await client.connect();
     } catch (primaryErr) {
@@ -64,7 +64,7 @@ export async function getMongoConnection(): Promise<MongoConnection | null> {
           maxPoolSize: 10,
           minPoolSize: 1,
           maxIdleTimeMS: 30000,
-          serverSelectionTimeoutMS: 5000,
+          serverSelectionTimeoutMS: 10000,
         });
         await client.connect();
       } catch (fallbackErr) {

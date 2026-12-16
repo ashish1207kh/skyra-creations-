@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { getPaymentInfo, registerContestant } from '../lib/api';
-import { uploadFileToR2 } from '../lib/storage';
+import { uploadFileToR2, resolveImageMimeType } from '../lib/storage';
 import { PaymentInfo } from '../types/index';
 import DynamicUpiPayment from '../components/DynamicUpiPayment';
 import MagneticButton from '../components/MagneticButton';
@@ -145,7 +145,8 @@ export default function RegistrationPage({
     const file = e.target.files?.[0];
     if (file) {
       const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
-      if (!allowedTypes.includes(file.type)) {
+      const resolvedMime = resolveImageMimeType(file);
+      if (!allowedTypes.includes(resolvedMime)) {
         setErrorMsg('Invalid photo format. Please upload JPG, PNG, or WebP.');
         return;
       }
@@ -172,7 +173,8 @@ export default function RegistrationPage({
     const file = e.target.files?.[0];
     if (file) {
       const allowedTypes = ['image/jpeg', 'image/png', 'image/webp'];
-      if (!allowedTypes.includes(file.type)) {
+      const resolvedMime = resolveImageMimeType(file);
+      if (!allowedTypes.includes(resolvedMime)) {
         setErrorMsg('Invalid payment screenshot format. Please upload JPG, PNG, or WebP.');
         return;
       }
@@ -737,7 +739,7 @@ export default function RegistrationPage({
                   </p>
                 </div>
 
-                <form onSubmit={handleProceedToStep2} className="space-y-6">
+                <form noValidate onSubmit={handleProceedToStep2} className="space-y-6">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                     {/* Full Name */}
                     <div className="sm:col-span-2">
@@ -875,6 +877,13 @@ export default function RegistrationPage({
                     </div>
                   </div>
 
+                  {errorMsg && (
+                    <div className="p-3.5 rounded-sm bg-red-950/70 border border-red-500/40 text-red-200 text-xs flex items-start space-x-2.5">
+                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                      <span>{errorMsg}</span>
+                    </div>
+                  )}
+
                   <div className="pt-4 flex flex-col-reverse sm:flex-row items-center justify-between gap-4">
                     {onBackToGateway && (
                       <button
@@ -923,7 +932,7 @@ export default function RegistrationPage({
                   </p>
                 </div>
 
-                <form onSubmit={handleProceedToStep3} className="space-y-6">
+                <form noValidate onSubmit={handleProceedToStep3} className="space-y-6">
                   {/* Category Selection */}
                   <div>
                     <label className="block font-mono-editorial text-[10px] uppercase tracking-wider text-[#BFC3C7] mb-2.5">
@@ -1084,6 +1093,13 @@ export default function RegistrationPage({
                     </div>
                   </div>
 
+                  {errorMsg && (
+                    <div className="p-3.5 rounded-sm bg-red-950/70 border border-red-500/40 text-red-200 text-xs flex items-start space-x-2.5">
+                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                      <span>{errorMsg}</span>
+                    </div>
+                  )}
+
                   {/* Actions */}
                   <div className="pt-4 flex flex-col-reverse sm:flex-row items-center justify-between gap-4">
                     <button
@@ -1137,7 +1153,7 @@ export default function RegistrationPage({
                   </p>
                 </div>
 
-                <form onSubmit={handleProceedToStep4} className="space-y-6">
+                <form noValidate onSubmit={handleProceedToStep4} className="space-y-6">
                   {/* Summary Profile Card */}
                   <div className="bg-[#080808] border border-white/15 rounded-sm p-5 sm:p-6 space-y-4">
                     <div className="flex items-start justify-between border-b border-white/10 pb-4">
@@ -1288,6 +1304,13 @@ export default function RegistrationPage({
                     </label>
                   </div>
 
+                  {errorMsg && (
+                    <div className="p-3.5 rounded-sm bg-red-950/70 border border-red-500/40 text-red-200 text-xs flex items-start space-x-2.5">
+                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                      <span>{errorMsg}</span>
+                    </div>
+                  )}
+
                   {/* Actions */}
                   <div className="pt-4 flex flex-col-reverse sm:flex-row items-center justify-between gap-4">
                     <button
@@ -1341,7 +1364,7 @@ export default function RegistrationPage({
                   </p>
                 </div>
 
-                <form onSubmit={handleFinalSubmit} className="space-y-6">
+                <form noValidate onSubmit={handleFinalSubmit} className="space-y-6">
                   {/* Payment Tier Selector: Full, Half, Partial, Token */}
                   <div>
                     <div className="flex items-center justify-between mb-2.5">
@@ -1574,6 +1597,13 @@ export default function RegistrationPage({
                     </motion.div>
                   )}
 
+                  {errorMsg && (
+                    <div className="p-3.5 rounded-sm bg-red-950/70 border border-red-500/40 text-red-200 text-xs flex items-start space-x-2.5">
+                      <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                      <span>{errorMsg}</span>
+                    </div>
+                  )}
+
                   {/* Actions */}
                   <div className="pt-4 flex flex-col-reverse sm:flex-row items-center justify-between gap-4">
                     <button
@@ -1593,8 +1623,10 @@ export default function RegistrationPage({
 
                     <MagneticButton
                       type="submit"
-                      disabled={loading || !isCaptchaVerified}
-                      className="w-full sm:w-auto px-9 py-4 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-xs font-bold uppercase tracking-wider rounded-sm transition-all shadow-xl flex items-center justify-center space-x-2 disabled:opacity-40 disabled:cursor-not-allowed"
+                      disabled={loading}
+                      className={`w-full sm:w-auto px-9 py-4 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-xs font-bold uppercase tracking-wider rounded-sm transition-all shadow-xl flex items-center justify-center space-x-2 disabled:opacity-50 ${
+                        !isCaptchaVerified && !loading ? 'opacity-85' : ''
+                      }`}
                     >
                       {loading ? (
                         <span>PROCESSING REGISTRATION...</span>

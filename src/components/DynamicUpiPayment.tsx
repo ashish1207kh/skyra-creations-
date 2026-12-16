@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { QRCodeSVG } from 'qrcode.react';
 import { 
@@ -11,6 +11,7 @@ import {
   AlertCircle,
   Phone,
   Sparkles,
+  Download,
   X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -84,8 +85,12 @@ export default function DynamicUpiPayment({
   showModalTrigger = true,
 }: DynamicUpiPaymentProps) {
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [copiedMobile, setCopiedMobile] = useState(false);
+  const [copiedAmount, setCopiedAmount] = useState(false);
+  const [downloadingQr, setDownloadingQr] = useState(false);
   const [appOpenNotice, setAppOpenNotice] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const qrContainerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (isModalOpen) {
@@ -101,12 +106,9 @@ export default function DynamicUpiPayment({
   // Recipient details from server/owner configuration (STRICTLY PRESERVED)
   const upiId = paymentInfo?.upi_id || 'sri.469512-1@oksbi';
   const upiName = paymentInfo?.upi_name || 'B Sriram';
-  const bankName = paymentInfo?.bank_name || 'Indian Bank';
-  const bankAccountRef = paymentInfo?.bank_account_ref || '5056';
   const associatedMobile = paymentInfo?.associated_mobile || '9342049287';
-  const aid = paymentInfo?.aid || 'uGICAgLCoysb4Rw';
 
-  // Generate unique payment transaction reference (tr) for this session
+  // Generate unique payment note reference for admin reconciliation
   const paymentReference = useMemo(() => {
     const timestamp = Date.now().toString(36).toUpperCase();
     const random = Math.floor(1000 + Math.random() * 9000);
@@ -120,60 +122,155 @@ export default function DynamicUpiPayment({
 
   const paymentDescription = useMemo(() => {
     const tag = paymentType === 'BALANCE_PAYMENT' ? 'Balance Fee' : 'Token Advance';
-    const reg = registrationId ? ` - ${registrationId}` : '';
-    return `SKYRA CREATIONS ${tag}${reg}`;
+    const reg = registrationId ? ` ${registrationId}` : '';
+    return `SKYRA CREATIONS ${tag}${reg}`.trim();
   }, [paymentType, registrationId]);
 
-  // Dynamic standards-compliant UPI payment URI (NPCI standard)
-  const upiUri = useMemo(() => {
+  // Clean RFC-3986 (%20) NPCI P2P UPI query string (avoids '+' encoding and unsigned merchant 'tr'/'aid' rejections in PhonePe/Paytm/CRED/BHIM)
+  const upiQuery = useMemo(() => {
     const formattedAmount = Number(amount || 0).toFixed(2);
-    const params = new URLSearchParams({
-      pa: upiId,
-      pn: upiName,
-      am: formattedAmount,
-      cu: 'INR',
-      tn: paymentDescription,
-      tr: paymentReference,
-      aid: aid,
-    });
-    return `upi://pay?${params.toString()}`;
-  }, [upiId, upiName, amount, paymentDescription, paymentReference, aid]);
+    const parts = [
+      `pa=${encodeURIComponent(upiId)}`,
+      `pn=${encodeURIComponent(upiName)}`,
+      `am=${encodeURIComponent(formattedAmount)}`,
+      `cu=INR`,
+      `tn=${encodeURIComponent(paymentDescription)}`,
+    ];
+    return parts.join('&');
+  }, [upiId, upiName, amount, paymentDescription]);
 
-  // Deep-link intent handlers for specific apps
+  const upiUri = useMemo(() => `upi://pay?${upiQuery}`, [upiQuery]);
+
+  // Deep-link intent handlers for specific apps (compatible with Android & iOS)
   const handleLaunchUpi = (app: 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other') => {
+    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
     let deepLink = upiUri;
     let appLabel = 'UPI App';
 
     if (app === 'gpay') {
       appLabel = 'Google Pay';
-      deepLink = upiUri.replace('upi://pay', 'tez://upi/pay');
+      deepLink = `tez://upi/pay?${upiQuery}`;
     } else if (app === 'phonepe') {
       appLabel = 'PhonePe';
-      deepLink = upiUri.replace('upi://pay', 'phonepe://pay');
+      deepLink = isAndroid
+        ? `intent://pay?${upiQuery}#Intent;scheme=upi;package=com.phonepe.app;end`
+        : `phonepe://pay?${upiQuery}`;
     } else if (app === 'paytm') {
       appLabel = 'Paytm';
-      deepLink = upiUri.replace('upi://pay', 'paytmmp://pay');
+      deepLink = isAndroid
+        ? `intent://pay?${upiQuery}#Intent;scheme=upi;package=net.one97.paytm;end`
+        : `paytmmp://pay?${upiQuery}`;
     } else if (app === 'bhim') {
       appLabel = 'BHIM';
-      deepLink = upiUri.replace('upi://pay', 'bhim://pay');
+      deepLink = isAndroid
+        ? `intent://pay?${upiQuery}#Intent;scheme=upi;package=in.org.npci.upiapp;end`
+        : `upi://pay?${upiQuery}`;
     } else {
       appLabel = 'UPI App';
       deepLink = upiUri;
     }
 
-    setAppOpenNotice(`Initiating ${appLabel} with exact amount ₹${amount.toLocaleString('en-IN')}. If the app does not launch automatically on your device, please scan the dynamic QR code.`);
+    setAppOpenNotice(
+      `Opening ${appLabel} for ₹${amount.toLocaleString('en-IN')}. If your app shows a security warning or closes back to this page, tap "SAVE QR IMAGE" above and choose "Upload from Gallery" inside ${appLabel}, OR pay directly to UPI ID ${upiId} / mobile ${associatedMobile}.`
+    );
 
-    window.location.href = deepLink;
-
-    setTimeout(() => {
-      setAppOpenNotice(null);
-    }, 8000);
+    const link = document.createElement('a');
+    link.href = deepLink;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
   const handleCopyUpi = () => {
     navigator.clipboard.writeText(upiId);
     setCopiedUpi(true);
     setTimeout(() => setCopiedUpi(false), 2500);
+  };
+
+  const handleCopyMobile = () => {
+    navigator.clipboard.writeText(associatedMobile);
+    setCopiedMobile(true);
+    setTimeout(() => setCopiedMobile(false), 2500);
+  };
+
+  const handleCopyAmount = () => {
+    navigator.clipboard.writeText(String(amount));
+    setCopiedAmount(true);
+    setTimeout(() => setCopiedAmount(false), 2500);
+  };
+
+  // Export crisp high-contrast PNG QR card so mobile users can "Scan from Gallery" inside GPay/PhonePe/Paytm
+  const handleDownloadQrPng = () => {
+    const svgEl = qrContainerRef.current?.querySelector('svg');
+    if (!svgEl) return;
+    setDownloadingQr(true);
+
+    try {
+      const serializer = new XMLSerializer();
+      const svgStr = serializer.serializeToString(svgEl);
+      const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+      const url = URL.createObjectURL(svgBlob);
+      const img = new Image();
+
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        const width = 720;
+        const height = 880;
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, width, height);
+
+          ctx.fillStyle = '#0B0C10';
+          ctx.fillRect(0, 0, width, 110);
+
+          ctx.fillStyle = '#C6FF00';
+          ctx.font = 'bold 28px sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText('SKYRA CREATIONS — OFFICIAL UPI QR', width / 2, 52);
+
+          ctx.fillStyle = '#FFFFFF';
+          ctx.font = '600 22px monospace';
+          ctx.fillText(`PAYABLE: Rs. ${Number(amount).toLocaleString('en-IN')}`, width / 2, 90);
+
+          ctx.drawImage(img, 110, 150, 500, 500);
+
+          ctx.fillStyle = '#111827';
+          ctx.font = 'bold 26px sans-serif';
+          ctx.fillText(`Payee: ${upiName}`, width / 2, 705);
+
+          ctx.fillStyle = '#374151';
+          ctx.font = 'bold 24px monospace';
+          ctx.fillText(upiId, width / 2, 750);
+
+          ctx.fillStyle = '#4B5563';
+          ctx.font = '20px sans-serif';
+          ctx.fillText('Open GPay / PhonePe / Paytm -> Scan QR -> Upload from Gallery', width / 2, 815);
+
+          const pngUrl = canvas.toDataURL('image/png');
+          const dlLink = document.createElement('a');
+          dlLink.href = pngUrl;
+          dlLink.download = `Skyra-UPI-QR-Rs${amount}.png`;
+          document.body.appendChild(dlLink);
+          dlLink.click();
+          document.body.removeChild(dlLink);
+        }
+        URL.revokeObjectURL(url);
+        setDownloadingQr(false);
+      };
+
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        setDownloadingQr(false);
+      };
+
+      img.src = url;
+    } catch {
+      setDownloadingQr(false);
+    }
   };
 
   const paymentButtons = (
@@ -238,12 +335,54 @@ export default function DynamicUpiPayment({
         <motion.div 
           initial={{ opacity: 0, y: -6 }}
           animate={{ opacity: 1, y: 0 }}
-          className="p-3 bg-blue-950/40 border border-blue-500/30 rounded-sm text-xs text-blue-300 flex items-start space-x-2.5 mt-2"
+          className="p-3.5 bg-blue-950/50 border border-blue-400/40 rounded-sm text-xs text-blue-200 flex items-start space-x-2.5 mt-2"
         >
           <AlertCircle className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-          <span>{appOpenNotice}</span>
+          <div className="space-y-1.5 leading-relaxed">
+            <p>{appOpenNotice}</p>
+          </div>
         </motion.div>
       )}
+
+      {/* Reliable Mobile Fallback Instructions (Prevents UPI browser-intent blocks on personal VPAs) */}
+      <div className="p-3.5 rounded-sm bg-[#12141a] border border-amber-500/25 text-[11px] text-zinc-300 space-y-2">
+        <div className="flex items-center justify-between flex-wrap gap-1">
+          <span className="font-mono-editorial text-[10px] font-bold text-amber-300 uppercase tracking-wider flex items-center space-x-1.5">
+            <Smartphone className="w-3.5 h-3.5 text-amber-300" />
+            <span>IF UPI APP WARNS OR RETURNS WITHOUT PAYING</span>
+          </span>
+          <span className="font-mono-editorial text-[9px] text-zinc-400">2-SECOND ALTERNATIVE</span>
+        </div>
+        <p className="font-light leading-relaxed text-zinc-300">
+          Some banks/UPI apps block direct browser deep-links on the same phone. If that happens, tap <strong className="text-white">SAVE QR IMAGE</strong> and choose <strong className="text-[#C6FF00]">"Upload from Gallery"</strong> inside GPay / PhonePe / Paytm, or copy the UPI ID / Mobile below and pay manually:
+        </p>
+        <div className="flex flex-wrap gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={handleCopyUpi}
+            className="px-2.5 py-1.5 rounded-sm bg-white/5 hover:bg-white/10 border border-white/15 text-[10px] font-mono text-[#C6FF00] inline-flex items-center space-x-1.5"
+          >
+            {copiedUpi ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            <span>{copiedUpi ? 'COPIED UPI ID' : `COPY UPI: ${upiId}`}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCopyMobile}
+            className="px-2.5 py-1.5 rounded-sm bg-white/5 hover:bg-white/10 border border-white/15 text-[10px] font-mono text-white inline-flex items-center space-x-1.5"
+          >
+            {copiedMobile ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            <span>{copiedMobile ? 'COPIED MOBILE' : `COPY NO: ${associatedMobile}`}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCopyAmount}
+            className="px-2.5 py-1.5 rounded-sm bg-white/5 hover:bg-white/10 border border-white/15 text-[10px] font-mono text-zinc-200 inline-flex items-center space-x-1.5"
+          >
+            {copiedAmount ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+            <span>{copiedAmount ? 'COPIED AMOUNT' : `AMOUNT: ₹${amount}`}</span>
+          </button>
+        </div>
+      </div>
     </div>
   );
 
@@ -301,12 +440,20 @@ export default function DynamicUpiPayment({
               </span>
             </div>
 
-            {/* Associated Mobile Helpline */}
-            <div className="pt-3 border-t border-white/10 text-xs">
+            {/* Associated Mobile Helpline with Quick Copy */}
+            <div className="pt-3 border-t border-white/10 text-xs flex items-center justify-between gap-2">
               <div className="flex items-center space-x-2 text-zinc-300">
                 <Phone className="w-3.5 h-3.5 text-[#C6FF00] shrink-0" />
-                <span className="font-mono-editorial text-[11px]">Associated Mobile: +91 {associatedMobile}</span>
+                <span className="font-mono-editorial text-[11px]">Mobile / UPI No: +91 {associatedMobile}</span>
               </div>
+              <button
+                type="button"
+                onClick={handleCopyMobile}
+                className="px-2.5 py-1 rounded-sm bg-white/10 hover:bg-white/20 text-white font-mono-editorial text-[10px] font-semibold inline-flex items-center space-x-1 transition-colors border border-white/15 shrink-0"
+              >
+                {copiedMobile ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3 text-zinc-400" />}
+                <span>{copiedMobile ? 'COPIED' : 'COPY NO'}</span>
+              </button>
             </div>
 
             {/* UPI ID / VPA with Copy Button */}
@@ -340,7 +487,7 @@ export default function DynamicUpiPayment({
           </div>
         </div>
 
-        {/* Right Column: Fresh Dynamic QR Code */}
+        {/* Right Column: Fresh Dynamic QR Code + Download PNG */}
         <div className="flex flex-col items-center justify-center bg-[#12141a] border border-white/10 rounded-sm p-6 text-center shadow-inner">
           <div className="font-mono-editorial text-[11px] font-bold text-[#C6FF00] uppercase tracking-widest mb-2 flex items-center space-x-1.5">
             <QrCode className="w-4 h-4" />
@@ -351,7 +498,7 @@ export default function DynamicUpiPayment({
           </p>
 
           {/* Dynamic QR Code Render */}
-          <div className="bg-white p-4 rounded-sm shadow-2xl border-2 border-white/20">
+          <div ref={qrContainerRef} className="bg-white p-4 rounded-sm shadow-2xl border-2 border-white/20">
             <QRCodeSVG
               value={upiUri}
               size={180}
@@ -361,7 +508,17 @@ export default function DynamicUpiPayment({
             />
           </div>
 
-          <div className="mt-4 text-[11px] text-zinc-400 space-y-1.5">
+          <button
+            type="button"
+            onClick={handleDownloadQrPng}
+            disabled={downloadingQr}
+            className="mt-4 px-4 py-2 rounded-sm bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-[11px] font-bold uppercase tracking-wider inline-flex items-center space-x-2 transition-all shadow-md active:scale-98"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>{downloadingQr ? 'SAVING QR...' : 'SAVE QR IMAGE (FOR GALLERY SCAN)'}</span>
+          </button>
+
+          <div className="mt-3.5 text-[11px] text-zinc-400 space-y-1.5">
             <span className="block text-white font-mono-editorial text-xs font-semibold">SCAN WITH ANY UPI APP</span>
             <div className="flex items-center justify-center space-x-3.5 pt-1">
               <img src={gpayLogo} alt="Google Pay" className="h-4 w-auto object-contain opacity-90 hover:opacity-100 transition-opacity" />
@@ -434,13 +591,25 @@ export default function DynamicUpiPayment({
               </div>
 
               {/* Dynamic QR in Modal */}
-              <div className="bg-white p-3 sm:p-4 rounded-sm shadow-xl w-fit mx-auto mb-2 border-2 border-white/20">
+              <div className="bg-white p-3 sm:p-4 rounded-sm shadow-xl w-fit mx-auto mb-3 border-2 border-white/20">
                 <QRCodeSVG
                   value={upiUri}
                   size={165}
                   level="H"
                   includeMargin={false}
                 />
+              </div>
+
+              <div className="text-center mb-3">
+                <button
+                  type="button"
+                  onClick={handleDownloadQrPng}
+                  disabled={downloadingQr}
+                  className="px-4 py-2 rounded-sm bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-[11px] font-bold uppercase tracking-wider inline-flex items-center space-x-2 transition-all shadow-md"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{downloadingQr ? 'SAVING QR...' : 'SAVE QR IMAGE (UPLOAD IN APP)'}</span>
+                </button>
               </div>
 
               {/* Supported App Strip in Modal */}

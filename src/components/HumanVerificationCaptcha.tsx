@@ -95,62 +95,60 @@ export default function HumanVerificationCaptcha({
     ctx.fillText(text, canvas.width / 2, canvas.height / 2);
   }, [mode, num1, num2, operator]);
 
-  // ─── SLIDER DRAG LOGIC ─────────────────────────────────────────────────────
-  const handleTouchStart = (e: React.TouchEvent | React.MouseEvent) => {
-    if (isVerified) return;
-    setIsDragging(true);
-    const clientX = 'touches' in e ? e.touches[0].clientX : (e as React.MouseEvent).clientX;
-    startXRef.current = clientX - currentPosRef.current;
+  // ─── SLIDER DRAG LOGIC (Pointer Events for rock-solid Android/iOS touch) ────
+  const thumbRef = useRef<HTMLDivElement>(null);
+
+  const getTrackMax = () => {
+    if (!trackRef.current) return 200;
+    const thumbWidth = thumbRef.current?.offsetWidth || 44;
+    return Math.max(40, trackRef.current.clientWidth - thumbWidth - 8);
   };
 
-  const handleTouchMove = (e: TouchEvent | MouseEvent) => {
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (isVerified) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setIsDragging(true);
+    startXRef.current = e.clientX - currentPosRef.current;
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!isDragging || isVerified || !trackRef.current) return;
-    const clientX = 'touches' in e ? (e as TouchEvent).touches[0].clientX : (e as MouseEvent).clientX;
-    const trackWidth = trackRef.current.clientWidth - 52; // thumb size = 48px + margin
-    const newPos = Math.max(0, Math.min(trackWidth, clientX - startXRef.current));
-    
+    const maxTrack = getTrackMax();
+    const newPos = Math.max(0, Math.min(maxTrack, e.clientX - startXRef.current));
+
     currentPosRef.current = newPos;
     setSliderPos(newPos);
 
-    // If dragged >= 90% of track, trigger verified
-    if (newPos >= trackWidth * 0.90) {
+    // Unlock cleanly at 76% so Android/iOS right-edge back swipe never interrupts the final stretch
+    if (newPos >= maxTrack * 0.76) {
       setIsDragging(false);
-      setSliderPos(trackWidth);
+      currentPosRef.current = maxTrack;
+      setSliderPos(maxTrack);
       setIsVerified(true);
       onVerified(true);
     }
   };
 
-  const handleTouchEnd = () => {
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isVerified) return;
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
     setIsDragging(false);
-    if (!trackRef.current) return;
-    const trackWidth = trackRef.current.clientWidth - 52;
-    if (currentPosRef.current < trackWidth * 0.90) {
-      // Snap back to zero
+    const maxTrack = getTrackMax();
+    if (currentPosRef.current >= maxTrack * 0.76) {
+      currentPosRef.current = maxTrack;
+      setSliderPos(maxTrack);
+      setIsVerified(true);
+      onVerified(true);
+    } else {
       currentPosRef.current = 0;
       setSliderPos(0);
     }
   };
 
-  useEffect(() => {
-    if (isDragging) {
-      window.addEventListener('mousemove', handleTouchMove);
-      window.addEventListener('mouseup', handleTouchEnd);
-      window.addEventListener('touchmove', handleTouchMove);
-      window.addEventListener('touchend', handleTouchEnd);
-    }
-    return () => {
-      window.removeEventListener('mousemove', handleTouchMove);
-      window.removeEventListener('mouseup', handleTouchEnd);
-      window.removeEventListener('touchmove', handleTouchMove);
-      window.removeEventListener('touchend', handleTouchEnd);
-    };
-  }, [isDragging]);
-
-  // ─── MATH VERIFICATION ─────────────────────────────────────────────────────
-  const handleMathVerify = (e: React.FormEvent) => {
-    e.preventDefault();
+  // ─── MATH VERIFICATION (avoids nested <form> inside Registration/Payment forms) ─
+  const handleMathVerify = () => {
     const correct = operator === '+' ? num1 + num2 : num1 - num2;
     if (parseInt(userAnswer.trim(), 10) === correct) {
       setIsVerified(true);
@@ -217,7 +215,7 @@ export default function HumanVerificationCaptcha({
               >
                 {/* Progress highlight behind thumb */}
                 <div
-                  className="absolute left-0 top-0 bottom-0 bg-[#C6FF00]/20 border-r border-[#C6FF00]"
+                  className="absolute left-0 top-0 bottom-0 bg-[#C6FF00]/20 border-r border-[#C6FF00] pointer-events-none"
                   style={{ width: `${sliderPos + 24}px` }}
                 />
 
@@ -230,17 +228,26 @@ export default function HumanVerificationCaptcha({
 
                 {/* Draggable Thumb */}
                 <div
-                  onMouseDown={handleTouchStart}
-                  onTouchStart={handleTouchStart}
+                  ref={thumbRef}
+                  role="slider"
+                  aria-label="Slide right to confirm you are human"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round((sliderPos / Math.max(1, getTrackMax())) * 100)}
+                  tabIndex={0}
+                  onPointerDown={handlePointerDown}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={handlePointerUpOrCancel}
+                  onPointerCancel={handlePointerUpOrCancel}
                   style={{ transform: `translateX(${sliderPos}px)` }}
-                  className="relative z-10 w-11 h-10 rounded-sm bg-[#C6FF00] text-black flex items-center justify-center cursor-grab active:cursor-grabbing shadow-lg transition-transform touch-none"
+                  className="relative z-10 w-11 h-10 rounded-sm bg-[#C6FF00] text-black flex items-center justify-center cursor-grab active:cursor-grabbing shadow-lg touch-none select-none"
                 >
-                  <Lock className="w-4 h-4 text-black" />
+                  <Lock className="w-4 h-4 text-black pointer-events-none" />
                 </div>
               </div>
 
               <div className="flex justify-between items-center text-[10px] font-mono-editorial text-zinc-500 pt-1">
-                <span>Drag thumb fully right to unlock</span>
+                <span>Slide thumb right to unlock</span>
                 <button
                   type="button"
                   onClick={() => setMode('math')}
@@ -252,9 +259,9 @@ export default function HumanVerificationCaptcha({
             </div>
           )}
 
-          {/* Mode 2: Visual Math Challenge */}
+          {/* Mode 2: Visual Math Challenge (non-form container to avoid nested forms) */}
           {mode === 'math' && (
-            <form onSubmit={handleMathVerify} className="space-y-2">
+            <div className="space-y-2">
               <div className="flex flex-col sm:flex-row items-center gap-3">
                 {/* Visual Distorted Canvas */}
                 <div className="relative border border-white/15 rounded-sm overflow-hidden bg-black shrink-0">
@@ -273,17 +280,24 @@ export default function HumanVerificationCaptcha({
                 <div className="flex-1 w-full flex items-center space-x-2">
                   <input
                     type="number"
-                    required
+                    inputMode="numeric"
                     value={userAnswer}
                     onChange={(e) => {
                       setUserAnswer(e.target.value);
                       setMathError(false);
                     }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleMathVerify();
+                      }
+                    }}
                     placeholder="Enter answer"
                     className="flex-1 bg-[#12141a] border border-white/15 rounded-sm px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-[#C6FF00]"
                   />
                   <button
-                    type="submit"
+                    type="button"
+                    onClick={handleMathVerify}
                     className="px-4 py-2 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-[11px] font-bold uppercase rounded-sm shrink-0"
                   >
                     VERIFY
@@ -307,7 +321,7 @@ export default function HumanVerificationCaptcha({
                   Use slider instead
                 </button>
               </div>
-            </form>
+            </div>
           )}
         </div>
       )}

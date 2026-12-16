@@ -27,7 +27,7 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { getPaymentInfo, lookupParticipant, submitBalancePayment, registerContestant } from '../lib/api';
-import { uploadFileToR2 } from '../lib/storage';
+import { uploadFileToR2, resolveImageMimeType } from '../lib/storage';
 import { PaymentInfo, Participant } from '../types/index';
 import DynamicUpiPayment from '../components/DynamicUpiPayment';
 import MagneticButton from '../components/MagneticButton';
@@ -178,7 +178,7 @@ export default function PaymentPage({
     const file = e.target.files?.[0];
     if (file) {
       const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-      if (!allowed.includes(file.type)) {
+      if (!allowed.includes(resolveImageMimeType(file))) {
         setBalanceError('Invalid image format. Please upload JPG, PNG, or WebP.');
         return;
       }
@@ -270,7 +270,7 @@ export default function PaymentPage({
     const file = e.target.files?.[0];
     if (file) {
       const allowed = ['image/jpeg', 'image/png', 'image/webp'];
-      if (!allowed.includes(file.type)) {
+      if (!allowed.includes(resolveImageMimeType(file))) {
         setRegError('Invalid image format. Please upload JPG, PNG, or WebP.');
         return;
       }
@@ -815,7 +815,7 @@ export default function PaymentPage({
                       </p>
                     </div>
 
-                    <form onSubmit={handleBalanceSubmit} className="space-y-6">
+                    <form noValidate onSubmit={handleBalanceSubmit} className="space-y-6">
                       {/* Amount Selection with Full, Half, and Partial options */}
                       <div>
                         <div className="flex items-center justify-between mb-2">
@@ -1031,8 +1031,10 @@ export default function PaymentPage({
                       {/* Submit Button */}
                       <MagneticButton
                         type="submit"
-                        disabled={balanceSubmitting || !balanceCaptchaVerified}
-                        className="w-full py-4 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-xs font-bold uppercase tracking-wider rounded-sm transition-all shadow-lg flex items-center justify-center space-x-2 disabled:opacity-40 disabled:cursor-not-allowed"
+                        disabled={balanceSubmitting}
+                        className={`w-full py-4 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-xs font-bold uppercase tracking-wider rounded-sm transition-all shadow-lg flex items-center justify-center space-x-2 disabled:opacity-50 ${
+                          !balanceCaptchaVerified && !balanceSubmitting ? 'opacity-85' : ''
+                        }`}
                       >
                         {balanceSubmitting ? (
                           <>
@@ -1216,7 +1218,7 @@ export default function PaymentPage({
                     </span>
                   </div>
 
-                  <form onSubmit={handleRegSubmit} className="space-y-6">
+                  <form noValidate onSubmit={handleRegSubmit} className="space-y-6">
                     {/* Transaction ID / UTR */}
                     <div>
                       <div className="flex flex-wrap items-center justify-between gap-1 mb-1.5">
@@ -1369,8 +1371,10 @@ export default function PaymentPage({
                     {/* Submit Button */}
                     <MagneticButton
                       type="submit"
-                      disabled={regSubmitting || !regCaptchaVerified}
-                      className="w-full py-4 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-xs font-bold uppercase tracking-wider rounded-sm transition-all shadow-lg flex items-center justify-center space-x-2 disabled:opacity-40 disabled:cursor-not-allowed"
+                      disabled={regSubmitting}
+                      className={`w-full py-4 bg-[#C6FF00] hover:bg-[#D8FF33] text-black font-mono-editorial text-xs font-bold uppercase tracking-wider rounded-sm transition-all shadow-lg flex items-center justify-center space-x-2 disabled:opacity-50 ${
+                        !regCaptchaVerified && !regSubmitting ? 'opacity-85' : ''
+                      }`}
                     >
                       {regSubmitting ? (
                         <>
