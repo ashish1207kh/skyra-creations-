@@ -362,7 +362,24 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     try {
-      const participants = await listRegistrations();
+      const [rawParticipants, rawPayments] = await Promise.all([
+        listRegistrations(),
+        listAllPayments(),
+      ]);
+      const participants: any[] = Array.isArray(rawParticipants) ? rawParticipants : (rawParticipants?.items || []);
+      const allPayments: any[] = Array.isArray(rawPayments) ? rawPayments : (rawPayments?.items || []);
+
+      const paymentsByReg = new Map<string, any[]>();
+      for (const pay of allPayments) {
+        const key = String(pay.reg_id || '').toUpperCase();
+        if (!key) continue;
+        if (!paymentsByReg.has(key)) paymentsByReg.set(key, []);
+        paymentsByReg.get(key)!.push(pay);
+      }
+      paymentsByReg.forEach((list) => {
+        list.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+      });
+
       const rows = [
         [
           'Registration ID',
@@ -380,30 +397,44 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           'Verified Amount Paid (INR)',
           'Outstanding Balance (INR)',
           'Registration Status',
+          'Payment Count',
+          'Payment Breakdown',
+          'All UTR References',
           'Model Photo Key',
           'Terms Version',
           'Registration Date',
         ],
-        ...participants.map((p: any) => [
-          p.reg_id,
-          p.full_name,
-          p.email,
-          p.mobile,
-          p.whatsapp,
-          p.city,
-          p.gender,
-          p.dob,
-          p.category,
-          p.height || '',
-          p.instagram || '',
-          p.total_fee,
-          p.amount_paid,
-          p.balance_due,
-          p.status,
-          p.model_photo_r2_key || '',
-          p.terms_version || '2026.2',
-          p.created_at,
-        ]),
+        ...participants.map((p: any) => {
+          const pPays = paymentsByReg.get(String(p.reg_id || '').toUpperCase()) || [];
+          const breakdown = pPays
+            .map((pay, idx) => `#${idx + 1}: Rs.${pay.amount} (${pay.payment_type === 'INITIAL_REGISTRATION' ? 'Initial' : 'Balance'} - ${pay.status})`)
+            .join(' | ');
+          const utrs = pPays.map((pay, idx) => `#${idx + 1}: ${pay.transaction_id}`).join(' | ');
+
+          return [
+            p.reg_id,
+            p.full_name,
+            p.email,
+            p.mobile,
+            p.whatsapp,
+            p.city,
+            p.gender,
+            p.dob,
+            p.category,
+            p.height || '',
+            p.instagram || '',
+            p.total_fee,
+            p.amount_paid,
+            p.balance_due,
+            p.status,
+            pPays.length,
+            breakdown,
+            utrs,
+            p.model_photo_r2_key || '',
+            p.terms_version || '2026.2',
+            p.created_at,
+          ];
+        }),
       ];
 
       const csvContent = rows

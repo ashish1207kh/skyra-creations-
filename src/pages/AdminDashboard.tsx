@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   ShieldCheck, 
@@ -116,6 +116,7 @@ export default function AdminDashboard() {
   const [categoryFilter, setCategoryFilter] = useState('ALL');
   const [participantStatusFilter, setParticipantStatusFilter] = useState('ALL');
   const [paymentTypeFilter, setPaymentTypeFilter] = useState('ALL');
+  const [queueViewMode, setQueueViewMode] = useState<'grouped' | 'flat'>('grouped');
 
   // Copy feedback
   const [copiedText, setCopiedText] = useState<string | null>(null);
@@ -567,7 +568,129 @@ export default function AdminDashboard() {
   // Mathematical Audit Equation: Expected Total Contract Value = Verified Revenue + Outstanding Balance Due
   const isEquationBalanced = calculatedContractedFee === (displayVerifiedRevenue + displayTotalOutstanding);
 
-  // Filtered Payments for Queue
+  // Group all payments chronologically per unique Registration ID (prevents duplicate contestant rows)
+  const paymentsByRegId = useMemo(() => {
+    const map = new Map<string, Payment[]>();
+    for (const pay of payments) {
+      const key = (pay.reg_id || '').toUpperCase();
+      if (!key) continue;
+      if (!map.has(key)) map.set(key, []);
+      map.get(key)!.push(pay);
+    }
+    map.forEach((list) => {
+      list.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    });
+    return map;
+  }, [payments]);
+
+  // Quick lookup for participant record by Registration ID
+  const participantByRegId = useMemo(() => {
+    const map = new Map<string, Participant>();
+    for (const p of participants) {
+      if (p.reg_id) map.set(p.reg_id.toUpperCase(), p);
+    }
+    return map;
+  }, [participants]);
+
+  // Grouped contestant queue rows (1 row per contestant, showing all installments & screenshots together)
+  const groupedQueueRows = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    const groups: Array<{
+      reg_id: string;
+      participantName: string;
+      mobile: string;
+      category: string;
+      photoUrl: string | null;
+      photoKey: string | null;
+      participantRecord?: Participant;
+      payments: Payment[];
+      totalFee: number;
+      verifiedTotal: number;
+      pendingTotal: number;
+      rejectedTotal: number;
+      balanceDue: number;
+      overallStatus: 'FULLY_PAID' | 'PARTIALLY_PAID' | 'PENDING' | 'REJECTED';
+      hasPending: boolean;
+      latestActivityMs: number;
+    }> = [];
+
+    paymentsByRegId.forEach((payList, upperRegId) => {
+      const firstPay = payList[0] as any;
+      const pRec = participantByRegId.get(upperRegId);
+      const participantName = pRec?.full_name || firstPay?.participant?.full_name || 'Participant';
+      const mobile = pRec?.whatsapp || pRec?.mobile || firstPay?.participant?.whatsapp || firstPay?.participant?.mobile || '';
+      const category = pRec?.category || firstPay?.participant?.category || '';
+      const photoUrl = pRec?.model_photo_url || firstPay?.model_photo_url || null;
+      const photoKey = pRec?.model_photo_r2_key || firstPay?.participant?.model_photo_r2_key || null;
+
+      const totalFee = typeof pRec?.total_fee === 'number' && pRec.total_fee > 0 ? pRec.total_fee : 3000;
+      const verifiedTotal = payList
+        .filter((p) => p.status === 'VERIFIED')
+        .reduce((acc, p) => acc + (typeof p.amount === 'number' ? p.amount : 0), 0);
+      const pendingTotal = payList
+        .filter((p) => p.status === 'PENDING')
+        .reduce((acc, p) => acc + (typeof p.amount === 'number' ? p.amount : 0), 0);
+      const rejectedTotal = payList
+        .filter((p) => p.status === 'REJECTED')
+        .reduce((acc, p) => acc + (typeof p.amount === 'number' ? p.amount : 0), 0);
+      const balanceDue = Math.max(0, totalFee - verifiedTotal);
+      const hasPending = payList.some((p) => p.status === 'PENDING');
+
+      let overallStatus: 'FULLY_PAID' | 'PARTIALLY_PAID' | 'PENDING' | 'REJECTED' = 'PENDING';
+      if (verifiedTotal >= totalFee && totalFee > 0) {
+        overallStatus = 'FULLY_PAID';
+      } else if (verifiedTotal > 0) {
+        overallStatus = 'PARTIALLY_PAID';
+      } else if (!hasPending && rejectedTotal > 0) {
+        overallStatus = 'REJECTED';
+      }
+
+      const latestActivityMs = Math.max(
+        ...payList.map((p) => new Date(p.created_at).getTime() || 0)
+      );
+
+      // Apply search, status, and payment-type filters
+      const matchesSearch = !q ||
+        upperRegId.toLowerCase().includes(q) ||
+        participantName.toLowerCase().includes(q) ||
+        mobile.toLowerCase().includes(q) ||
+        payList.some((p) => (p.transaction_id || '').toLowerCase().includes(q));
+
+      const matchesStatus = statusFilter === 'ALL' || payList.some((p) => p.status === statusFilter);
+      const matchesPaymentType = paymentTypeFilter === 'ALL' || payList.some((p) => p.payment_type === paymentTypeFilter);
+
+      if (matchesSearch && matchesStatus && matchesPaymentType) {
+        groups.push({
+          reg_id: firstPay.reg_id || upperRegId,
+          participantName,
+          mobile,
+          category,
+          photoUrl,
+          photoKey,
+          participantRecord: pRec,
+          payments: payList,
+          totalFee,
+          verifiedTotal,
+          pendingTotal,
+          rejectedTotal,
+          balanceDue,
+          overallStatus,
+          hasPending,
+          latestActivityMs,
+        });
+      }
+    });
+
+    // Prioritize contestants with pending review at the top, otherwise order chronologically by Slot/Reg ID
+    return groups.sort((a, b) => {
+      if (a.hasPending !== b.hasPending) return a.hasPending ? -1 : 1;
+      const numA = parseInt(a.reg_id.replace(/\D/g, '') || '0', 10);
+      const numB = parseInt(b.reg_id.replace(/\D/g, '') || '0', 10);
+      return numA - numB;
+    });
+  }, [paymentsByRegId, participantByRegId, searchQuery, statusFilter, paymentTypeFilter]);
+
+  // Flat filtered payments (used only when toggled to "All Transactions")
   const filteredPayments = payments.filter((p) => {
     const q = searchQuery.toLowerCase().trim();
     const participantName = ((p as any).participant?.full_name || '').toLowerCase();
@@ -910,19 +1033,54 @@ export default function AdminDashboard() {
         <div className="bg-[#12151e] border border-zinc-800 rounded-2xl overflow-hidden shadow-xl">
           <div className="p-4 sm:p-6 border-b border-zinc-800 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
             <div>
-              <div className="flex items-center space-x-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h2 className="font-serif text-lg font-bold text-white">Payment Verification Queue</h2>
-                <span className="px-2 py-0.5 rounded-sm bg-white/10 text-xs font-mono text-zinc-300">
-                  {filteredPayments.length} shown
+                <span className="px-2 py-0.5 rounded-sm bg-[#C6FF00]/15 text-[#C6FF00] border border-[#C6FF00]/30 text-xs font-mono font-bold">
+                  {queueViewMode === 'grouped'
+                    ? `${groupedQueueRows.length} unique contestant${groupedQueueRows.length === 1 ? '' : 's'}`
+                    : `${filteredPayments.length} transactions`}
                 </span>
+                {queueViewMode === 'grouped' && (
+                  <span className="px-2 py-0.5 rounded-sm bg-white/5 text-[11px] font-mono text-zinc-400">
+                    {groupedQueueRows.reduce((acc, g) => acc + g.payments.length, 0)} total receipts
+                  </span>
+                )}
               </div>
               <p className="text-xs text-zinc-400 mt-0.5">
-                Review submitted candidate photographs, bank transaction proofs, and verify payments against actual bank records.
+                {queueViewMode === 'grouped'
+                  ? 'Grouped by contestant (no duplicates). When someone pays again, all receipts & UTRs appear together in their single row.'
+                  : 'Showing every individual payment transaction row separately.'}
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
-              <div className="relative flex-1 sm:w-64 min-w-[200px]">
+              {/* View Toggle: Grouped (Default, No Duplicates) vs Individual Transactions */}
+              <div className="flex items-center rounded-sm border border-white/15 bg-[#080808] p-0.5 text-[10px] font-mono-editorial font-bold">
+                <button
+                  type="button"
+                  onClick={() => setQueueViewMode('grouped')}
+                  className={`px-2.5 py-1.5 rounded-sm transition-colors ${
+                    queueViewMode === 'grouped'
+                      ? 'bg-[#C6FF00] text-black'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  BY CONTESTANT
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQueueViewMode('flat')}
+                  className={`px-2.5 py-1.5 rounded-sm transition-colors ${
+                    queueViewMode === 'flat'
+                      ? 'bg-[#C6FF00] text-black'
+                      : 'text-zinc-400 hover:text-white'
+                  }`}
+                >
+                  ALL TXS ({payments.length})
+                </button>
+              </div>
+
+              <div className="relative flex-1 sm:w-56 min-w-[180px]">
                 <input
                   type="text"
                   value={searchQuery}
@@ -957,6 +1115,384 @@ export default function AdminDashboard() {
           </div>
 
           <div className="overflow-x-auto">
+            {queueViewMode === 'grouped' ? (
+              <table className="w-full text-left text-xs text-zinc-300">
+                <thead className="bg-[#0a0c12] text-zinc-400 uppercase tracking-wider text-[11px] border-b border-zinc-800">
+                  <tr>
+                    <th className="py-3.5 px-4">Registration ID</th>
+                    <th className="py-3.5 px-4 text-center">Model Photo</th>
+                    <th className="py-3.5 px-4">Participant</th>
+                    <th className="py-3.5 px-4">Paid / Balance</th>
+                    <th className="py-3.5 px-4">All UTRs &amp; Installments</th>
+                    <th className="py-3.5 px-4 text-center">All Receipt Screenshots</th>
+                    <th className="py-3.5 px-4">Overall Status</th>
+                    <th className="py-3.5 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/80">
+                  {groupedQueueRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="py-12 text-center text-zinc-500">
+                        No contestant payments found matching your filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    groupedQueueRows.map((group) => (
+                      <tr key={group.reg_id} className={`hover:bg-zinc-800/30 transition-colors align-top ${group.hasPending ? 'bg-[#C6FF00]/[0.03]' : ''}`}>
+                        {/* Registration ID */}
+                        <td className="py-4 px-4 font-mono font-bold whitespace-nowrap">
+                          <div className="flex items-center space-x-1.5">
+                            <span className="text-[#C6FF00]">{group.reg_id}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleCopy(group.reg_id)}
+                              className="p-1 hover:text-[#C6FF00] text-zinc-500 transition-colors"
+                              title="Copy Registration ID"
+                            >
+                              {copiedText === group.reg_id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                            </button>
+                          </div>
+                          <span className={`inline-block mt-1.5 px-2 py-0.5 rounded-sm font-mono-editorial text-[9px] font-bold uppercase ${
+                            group.payments.length > 1
+                              ? 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
+                              : 'bg-white/5 text-zinc-400 border border-white/10'
+                          }`}>
+                            {group.payments.length} {group.payments.length === 1 ? 'PAYMENT' : 'PAYMENTS'}
+                          </span>
+                        </td>
+
+                        {/* Model Photo Thumbnail */}
+                        <td className="py-4 px-4 text-center">
+                          {group.photoUrl ? (
+                            <div
+                              onClick={() => handleViewCandidatePhoto(group.photoUrl!, group.participantName, group.reg_id, group.category)}
+                              className="group relative w-14 h-14 rounded-sm overflow-hidden border border-white/20 bg-black cursor-pointer hover:border-[#C6FF00] hover:shadow-lg hover:shadow-[#C6FF00]/20 transition-all shrink-0 mx-auto"
+                              title={`Click to inspect high-resolution portrait of ${group.participantName}`}
+                            >
+                              <img
+                                src={group.photoUrl}
+                                alt={group.participantName}
+                                className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-300"
+                              />
+                              <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                                <ZoomIn className="w-4 h-4 text-[#C6FF00]" />
+                              </div>
+                              <div className="absolute bottom-0 inset-x-0 bg-black/80 py-0.5 text-[8px] font-mono-editorial text-center text-zinc-300">
+                                PORTRAIT
+                              </div>
+                            </div>
+                          ) : group.photoKey ? (
+                            <button
+                              type="button"
+                              onClick={() => handleViewPhoto(group.photoKey, group.participantName, group.reg_id, group.category)}
+                              className="w-14 h-14 rounded-sm border border-dashed border-white/25 bg-white/5 flex flex-col items-center justify-center text-zinc-400 hover:text-[#C6FF00] hover:border-[#C6FF00] transition-all group shrink-0 mx-auto"
+                            >
+                              <User className="w-4 h-4" />
+                              <span className="text-[9px] font-mono-editorial mt-0.5 text-[#C6FF00]">PHOTO</span>
+                            </button>
+                          ) : (
+                            <div className="w-14 h-14 rounded-sm border border-white/10 bg-white/5 flex flex-col items-center justify-center text-zinc-600 shrink-0 mx-auto">
+                              <User className="w-4 h-4 text-zinc-600" />
+                              <span className="text-[8px] font-mono-editorial mt-0.5">NONE</span>
+                            </div>
+                          )}
+                        </td>
+
+                        {/* Participant Name */}
+                        <td className="py-4 px-4 font-medium text-white">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (group.participantRecord) setViewParticipantModal(group.participantRecord);
+                            }}
+                            className="text-left hover:text-[#C6FF00] transition-colors group"
+                          >
+                            <span className="block font-semibold text-sm group-hover:underline">{group.participantName}</span>
+                          </button>
+                          {group.category && (
+                            <span className="text-[10px] text-zinc-400 font-mono block mt-0.5">{group.category}</span>
+                          )}
+                          {group.mobile && (
+                            <span className="text-[10px] text-zinc-500 font-mono block mt-0.5">{group.mobile}</span>
+                          )}
+                        </td>
+
+                        {/* Consolidated Paid / Balance */}
+                        <td className="py-4 px-4 font-mono whitespace-nowrap">
+                          <div className="space-y-1">
+                            <div className="text-sm font-bold text-emerald-400">
+                              ₹{group.verifiedTotal.toLocaleString('en-IN')}
+                              <span className="text-[10px] text-zinc-500 font-normal"> / ₹{group.totalFee.toLocaleString('en-IN')}</span>
+                            </div>
+                            <div className="w-28 h-1.5 bg-white/10 rounded-full overflow-hidden">
+                              <div
+                                className={`h-full ${group.balanceDue === 0 ? 'bg-emerald-400' : 'bg-[#C6FF00]'}`}
+                                style={{ width: `${Math.min(100, Math.round((group.verifiedTotal / group.totalFee) * 100))}%` }}
+                              />
+                            </div>
+                            <div className="text-[10px]">
+                              {group.balanceDue === 0 ? (
+                                <span className="text-emerald-400 font-bold">₹0 DUE (CLEARED)</span>
+                              ) : (
+                                <span className="text-[#C6FF00] font-bold">Due: ₹{group.balanceDue.toLocaleString('en-IN')}</span>
+                              )}
+                            </div>
+                            {group.pendingTotal > 0 && (
+                              <div className="text-[10px] text-amber-300 font-bold">
+                                Pending: ₹{group.pendingTotal.toLocaleString('en-IN')}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+
+                        {/* Itemized Installments & UTRs */}
+                        <td className="py-4 px-4">
+                          <div className="space-y-2 min-w-[240px]">
+                            {group.payments.map((pay, idx) => (
+                              <div
+                                key={pay.id || pay.payment_id}
+                                className={`p-2 rounded-sm border text-[11px] font-mono ${
+                                  pay.status === 'PENDING'
+                                    ? 'bg-[#C6FF00]/5 border-[#C6FF00]/40'
+                                    : pay.status === 'REJECTED'
+                                    ? 'bg-red-950/20 border-red-500/30'
+                                    : 'bg-[#080808] border-white/10'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-[10px] font-bold text-white">
+                                    #{idx + 1} · {pay.payment_type === 'INITIAL_REGISTRATION' ? 'Initial' : 'Balance'} ·{' '}
+                                    <span className="text-[#C6FF00]">₹{pay.amount.toLocaleString('en-IN')}</span>
+                                  </span>
+                                  <span className={`px-1.5 py-0.5 rounded-sm text-[9px] font-bold uppercase ${
+                                    pay.status === 'VERIFIED'
+                                      ? 'bg-emerald-500/15 text-emerald-400'
+                                      : pay.status === 'REJECTED'
+                                      ? 'bg-red-500/15 text-red-400'
+                                      : 'bg-[#C6FF00]/20 text-[#C6FF00]'
+                                  }`}>
+                                    {pay.status}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-1.5 mt-1">
+                                  <span className="text-[10px] text-zinc-300 select-all truncate max-w-[180px]" title={pay.transaction_id}>
+                                    UTR: {pay.transaction_id}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleCopy(pay.transaction_id)}
+                                    className="p-0.5 hover:text-[#C6FF00] text-zinc-500 shrink-0"
+                                    title="Copy UTR Reference"
+                                  >
+                                    {copiedText === pay.transaction_id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                  </button>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </td>
+
+                        {/* All Payment Proof Screenshots Side-by-Side */}
+                        <td className="py-4 px-4">
+                          <div className="flex flex-wrap items-center justify-center gap-2 min-w-[130px]">
+                            {group.payments.map((pay, idx) => (
+                              <div key={pay.id || pay.payment_id} className="flex flex-col items-center gap-1">
+                                {pay.view_url && pay.view_url !== '/logo.png' ? (
+                                  <div
+                                    onClick={() => handleViewReceipt(pay)}
+                                    className={`group relative w-14 h-14 rounded-sm overflow-hidden border bg-black cursor-pointer hover:border-[#C6FF00] hover:shadow-lg hover:shadow-[#C6FF00]/20 transition-all shrink-0 ${
+                                      pay.status === 'PENDING'
+                                        ? 'border-[#C6FF00]'
+                                        : pay.status === 'REJECTED'
+                                        ? 'border-red-500/60'
+                                        : 'border-emerald-500/40'
+                                    }`}
+                                    title={`Receipt #${idx + 1} · ₹${pay.amount} · UTR: ${pay.transaction_id} (Click to zoom & verify)`}
+                                  >
+                                    <img
+                                      src={pay.view_url}
+                                      alt={`Receipt #${idx + 1} ${pay.transaction_id}`}
+                                      onError={(e) => {
+                                        const target = e.currentTarget;
+                                        if (!target.dataset.fallbackApplied) {
+                                          target.dataset.fallbackApplied = 'true';
+                                          target.src = '/logo.png';
+                                        }
+                                      }}
+                                      className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-300"
+                                    />
+                                    <div className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                                      <ZoomIn className="w-4 h-4 text-[#C6FF00]" />
+                                    </div>
+                                    <div className="absolute bottom-0 inset-x-0 bg-black/85 py-0.5 text-[8px] font-mono-editorial text-center text-[#C6FF00] font-bold">
+                                      #{idx + 1} ₹{pay.amount}
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleViewReceipt(pay)}
+                                    className="w-14 h-14 rounded-sm bg-white/5 hover:bg-white/10 text-zinc-200 text-[9px] font-mono border border-white/15 flex flex-col items-center justify-center"
+                                  >
+                                    <ZoomIn className="w-3.5 h-3.5 text-[#C6FF00] mb-0.5" />
+                                    <span>#{idx + 1}</span>
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </td>
+
+                        {/* Overall Contestant Payment Status */}
+                        <td className="py-4 px-4 whitespace-nowrap">
+                          <span className={`inline-block px-2.5 py-1 rounded-sm font-mono-editorial text-[10px] font-bold uppercase ${
+                            group.overallStatus === 'FULLY_PAID'
+                              ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                              : group.overallStatus === 'PARTIALLY_PAID'
+                              ? 'bg-[#C6FF00]/15 text-[#C6FF00] border border-[#C6FF00]/30'
+                              : group.overallStatus === 'REJECTED'
+                              ? 'bg-red-500/15 text-red-400 border border-red-500/30'
+                              : 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
+                          }`}>
+                            {group.overallStatus === 'FULLY_PAID'
+                              ? 'FULL PAID'
+                              : group.overallStatus === 'PARTIALLY_PAID'
+                              ? 'PARTIAL PAID'
+                              : group.overallStatus === 'REJECTED'
+                              ? 'REJECTED'
+                              : 'PENDING REVIEW'}
+                          </span>
+                          {group.hasPending && (
+                            <span className="block text-[9px] font-mono text-amber-300 mt-1.5 font-bold">
+                              ● Needs review
+                            </span>
+                          )}
+                        </td>
+
+                        {/* Actions (Per-Installment Verify/Reject/Reset + WhatsApp) */}
+                        <td className="py-4 px-4 text-right whitespace-nowrap">
+                          <div className="flex flex-col items-end gap-2">
+                            {group.payments.map((pay, idx) => (
+                              <div key={pay.id || pay.payment_id} className="flex items-center justify-end gap-1">
+                                <span className="text-[9px] font-mono text-zinc-500 mr-0.5">#{idx + 1}</span>
+                                {pay.status === 'PENDING' && (
+                                  <>
+                                    <button
+                                      disabled={verifyingId === pay.payment_id}
+                                      onClick={() => handleVerify(pay.payment_id, 'VERIFY')}
+                                      className="px-2 py-1 rounded-sm bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[10px] uppercase font-mono-editorial inline-flex items-center space-x-1"
+                                      title={`Verify Receipt #${idx + 1} (₹${pay.amount})`}
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>{verifyingId === pay.payment_id ? '...' : 'Verify'}</span>
+                                    </button>
+                                    <button
+                                      disabled={verifyingId === pay.payment_id}
+                                      onClick={() => {
+                                        setRejectModalPayment(pay);
+                                        setSelectedReasonOption('Invalid transaction reference');
+                                        setCustomReason('');
+                                      }}
+                                      className="px-2 py-1 rounded-sm bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/40 font-bold text-[10px] uppercase font-mono-editorial inline-flex items-center space-x-0.5"
+                                      title={`Reject Receipt #${idx + 1}`}
+                                    >
+                                      <X className="w-3 h-3" />
+                                      <span>Reject</span>
+                                    </button>
+                                  </>
+                                )}
+                                {pay.status === 'VERIFIED' && (
+                                  <>
+                                    <button
+                                      disabled={verifyingId === pay.payment_id}
+                                      onClick={() => {
+                                        setRejectModalPayment(pay);
+                                        setSelectedReasonOption('Payment revokation / invalid reference');
+                                        setCustomReason('');
+                                      }}
+                                      className="px-2 py-1 rounded-sm bg-red-950/40 hover:bg-red-900 text-red-400 border border-red-500/30 text-[10px] font-mono-editorial uppercase inline-flex items-center space-x-0.5"
+                                      title={`Change Receipt #${idx + 1} to Reject`}
+                                    >
+                                      <X className="w-3 h-3" />
+                                      <span>Reject</span>
+                                    </button>
+                                    <button
+                                      disabled={verifyingId === pay.payment_id}
+                                      onClick={() => handleVerify(pay.payment_id, 'PENDING')}
+                                      className="px-1.5 py-1 rounded-sm bg-amber-950/40 hover:bg-amber-900 text-amber-300 border border-amber-500/30 text-[10px] font-mono-editorial"
+                                      title={`Reset Receipt #${idx + 1} to Pending`}
+                                    >
+                                      <RefreshCw className={`w-3 h-3 ${verifyingId === pay.payment_id ? 'animate-spin' : ''}`} />
+                                    </button>
+                                  </>
+                                )}
+                                {pay.status === 'REJECTED' && (
+                                  <>
+                                    <button
+                                      disabled={verifyingId === pay.payment_id}
+                                      onClick={() => handleVerify(pay.payment_id, 'VERIFY')}
+                                      className="px-2 py-1 rounded-sm bg-emerald-950/40 hover:bg-emerald-800 text-emerald-300 border border-emerald-500/30 text-[10px] font-mono-editorial uppercase inline-flex items-center space-x-0.5"
+                                      title={`Change Receipt #${idx + 1} to Verify`}
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>Verify</span>
+                                    </button>
+                                    <button
+                                      disabled={verifyingId === pay.payment_id}
+                                      onClick={() => handleVerify(pay.payment_id, 'PENDING')}
+                                      className="px-1.5 py-1 rounded-sm bg-amber-950/40 hover:bg-amber-900 text-amber-300 border border-amber-500/30 text-[10px] font-mono-editorial"
+                                      title={`Reset Receipt #${idx + 1} to Pending`}
+                                    >
+                                      <RefreshCw className={`w-3 h-3 ${verifyingId === pay.payment_id ? 'animate-spin' : ''}`} />
+                                    </button>
+                                  </>
+                                )}
+                                <button
+                                  onClick={() => setDeletePaymentModal(pay)}
+                                  className="p-1 rounded-sm bg-red-950/40 hover:bg-red-900/60 text-red-400 border border-red-500/30 transition-colors"
+                                  title={`Delete Payment #${idx + 1} (₹${pay.amount})`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ))}
+
+                            {group.mobile && (
+                              <button
+                                onClick={() => openWhatsApp(group.mobile, group.participantName, group.reg_id, group.overallStatus)}
+                                className="px-2.5 py-1 rounded-sm bg-emerald-950/40 hover:bg-emerald-900/60 text-emerald-400 border border-emerald-500/30 text-[10px] font-mono-editorial transition-colors inline-flex items-center space-x-1 mt-1"
+                                title="Send WhatsApp Update"
+                              >
+                                <MessageSquare className="w-3 h-3" />
+                                <span>WhatsApp</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+                {groupedQueueRows.length > 0 && (
+                  <tfoot className="bg-[#08090d] border-t-2 border-white/20 text-zinc-300 font-mono text-xs">
+                    <tr>
+                      <td colSpan={3} className="py-3 px-4 font-bold text-white">
+                        {groupedQueueRows.length} UNIQUE CONTESTANTS ({groupedQueueRows.reduce((acc, g) => acc + g.payments.length, 0)} RECEIPTS):
+                      </td>
+                      <td className="py-3 px-4 font-bold text-emerald-400 text-sm">
+                        ₹{groupedQueueRows.reduce((acc, g) => acc + g.verifiedTotal, 0).toLocaleString('en-IN')}
+                      </td>
+                      <td colSpan={4} className="py-3 px-4 text-zinc-400 text-[11px]">
+                        Full Paid: {groupedQueueRows.filter((g) => g.overallStatus === 'FULLY_PAID').length} •{' '}
+                        Partial Paid: {groupedQueueRows.filter((g) => g.overallStatus === 'PARTIALLY_PAID').length} •{' '}
+                        Pending Review: ₹{groupedQueueRows.reduce((acc, g) => acc + g.pendingTotal, 0).toLocaleString('en-IN')} •{' '}
+                        Remaining Due: ₹{groupedQueueRows.reduce((acc, g) => acc + g.balanceDue, 0).toLocaleString('en-IN')}
+                      </td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            ) : (
             <table className="w-full text-left text-xs text-zinc-300">
               <thead className="bg-[#0a0c12] text-zinc-400 uppercase tracking-wider text-[11px] border-b border-zinc-800">
                 <tr>
@@ -1255,6 +1791,7 @@ export default function AdminDashboard() {
                 </tfoot>
               )}
             </table>
+            )}
           </div>
         </div>
       )}
@@ -1329,6 +1866,7 @@ export default function AdminDashboard() {
                   <th className="py-3.5 px-4">Total Fee</th>
                   <th className="py-3.5 px-4">Verified Paid</th>
                   <th className="py-3.5 px-4">Outstanding</th>
+                  <th className="py-3.5 px-4 text-center">Payment Proofs</th>
                   <th className="py-3.5 px-4">Terms</th>
                   <th className="py-3.5 px-4">Status</th>
                   <th className="py-3.5 px-4 text-right">Actions</th>
@@ -1337,7 +1875,7 @@ export default function AdminDashboard() {
               <tbody className="divide-y divide-zinc-800/80">
                 {filteredParticipants.length === 0 ? (
                   <tr>
-                    <td colSpan={12} className="py-12 text-center text-zinc-500">
+                    <td colSpan={13} className="py-12 text-center text-zinc-500">
                       No contestant records found matching your filters.
                     </td>
                   </tr>
@@ -1463,6 +2001,56 @@ export default function AdminDashboard() {
                           ₹{p.balance_due}
                         </td>
 
+                        {/* All Payment Receipt Screenshots (Combined in single row per contestant) */}
+                        <td className="py-3 px-4">
+                          {(() => {
+                            const regPayments = paymentsByRegId.get((p.reg_id || '').toUpperCase()) || [];
+                            if (regPayments.length === 0) {
+                              return <span className="text-[10px] font-mono text-zinc-600 block text-center">NONE</span>;
+                            }
+                            return (
+                              <div className="flex flex-wrap items-center justify-center gap-1.5 min-w-[110px]">
+                                {regPayments.map((pay, idx) => (
+                                  <div
+                                    key={pay.id || pay.payment_id}
+                                    onClick={() => handleViewReceipt(pay)}
+                                    className={`group relative w-12 h-12 rounded-sm overflow-hidden border bg-black cursor-pointer hover:border-[#C6FF00] transition-all shrink-0 ${
+                                      pay.status === 'PENDING'
+                                        ? 'border-[#C6FF00]'
+                                        : pay.status === 'REJECTED'
+                                        ? 'border-red-500/60'
+                                        : 'border-emerald-500/40'
+                                    }`}
+                                    title={`Receipt #${idx + 1} · ₹${pay.amount} · ${pay.status} · UTR: ${pay.transaction_id}`}
+                                  >
+                                    {pay.view_url && pay.view_url !== '/logo.png' ? (
+                                      <img
+                                        src={pay.view_url}
+                                        alt={`Receipt #${idx + 1}`}
+                                        onError={(e) => {
+                                          const target = e.currentTarget;
+                                          if (!target.dataset.fallbackApplied) {
+                                            target.dataset.fallbackApplied = 'true';
+                                            target.src = '/logo.png';
+                                          }
+                                        }}
+                                        className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-300"
+                                      />
+                                    ) : (
+                                      <div className="w-full h-full flex items-center justify-center text-zinc-400">
+                                        <ZoomIn className="w-3.5 h-3.5 text-[#C6FF00]" />
+                                      </div>
+                                    )}
+                                    <div className="absolute bottom-0 inset-x-0 bg-black/85 py-0.5 text-[7px] font-mono-editorial text-center text-[#C6FF00] font-bold">
+                                      ₹{pay.amount}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            );
+                          })()}
+                        </td>
+
                         <td className="py-3 px-4 font-mono text-zinc-400 text-[11px]">{p.terms_version || '2026.2'}</td>
 
                         {/* Status */}
@@ -1531,7 +2119,7 @@ export default function AdminDashboard() {
                     <td className="py-3 px-4 font-bold text-[#C6FF00]">
                       ₹{filteredParticipants.reduce((acc, p) => acc + (typeof p.balance_due === 'number' ? p.balance_due : 0), 0).toLocaleString('en-IN')}
                     </td>
-                    <td colSpan={3} className="py-3 px-4 text-zinc-400 text-[11px]">
+                    <td colSpan={4} className="py-3 px-4 text-zinc-400 text-[11px]">
                       Balance Check: Verified Paid + Outstanding = Total Fee
                     </td>
                   </tr>
@@ -2253,6 +2841,100 @@ export default function AdminDashboard() {
                   </div>
                 </div>
               </div>
+
+              {/* Consolidated Payment History & All Receipt Screenshots */}
+              {(() => {
+                const dossierPayments = paymentsByRegId.get((viewParticipantModal.reg_id || '').toUpperCase()) || [];
+                return (
+                  <div className="pt-4 border-t border-white/10 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono-editorial text-[10px] uppercase tracking-widest text-[#C6FF00] font-bold">
+                        PAYMENT HISTORY &amp; RECEIPT SCREENSHOTS ({dossierPayments.length})
+                      </span>
+                      <span className="font-mono text-[10px] text-zinc-400">
+                        {dossierPayments.length > 1 ? 'Multiple Installments Combined' : 'Single Payment'}
+                      </span>
+                    </div>
+
+                    {dossierPayments.length === 0 ? (
+                      <div className="p-4 rounded-sm bg-[#080808] border border-white/10 text-xs text-zinc-500 text-center">
+                        No payment screenshots submitted for this contestant yet.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {dossierPayments.map((pay, idx) => (
+                          <div
+                            key={pay.id || pay.payment_id}
+                            className={`p-3 rounded-sm border bg-[#080808] flex gap-3 items-start ${
+                              pay.status === 'PENDING'
+                                ? 'border-[#C6FF00]/50'
+                                : pay.status === 'REJECTED'
+                                ? 'border-red-500/40'
+                                : 'border-emerald-500/30'
+                            }`}
+                          >
+                            {/* Receipt Thumbnail */}
+                            <div
+                              onClick={() => handleViewReceipt(pay)}
+                              className="group relative w-16 h-20 rounded-sm overflow-hidden border border-white/20 bg-black cursor-pointer hover:border-[#C6FF00] shrink-0"
+                              title="Click to inspect receipt"
+                            >
+                              {pay.view_url && pay.view_url !== '/logo.png' ? (
+                                <img
+                                  src={pay.view_url}
+                                  alt={`Receipt #${idx + 1}`}
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform"
+                                />
+                              ) : (
+                                <div className="w-full h-full flex items-center justify-center">
+                                  <ZoomIn className="w-4 h-4 text-[#C6FF00]" />
+                                </div>
+                              )}
+                              <div className="absolute bottom-0 inset-x-0 bg-black/85 py-0.5 text-[8px] font-mono text-center text-[#C6FF00] font-bold">
+                                #{idx + 1}
+                              </div>
+                            </div>
+
+                            {/* Payment Details */}
+                            <div className="flex-1 min-w-0 text-[11px] font-mono space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-white">
+                                  ₹{pay.amount.toLocaleString('en-IN')}
+                                </span>
+                                <span className={`px-1.5 py-0.5 rounded-sm text-[9px] font-bold uppercase ${
+                                  pay.status === 'VERIFIED'
+                                    ? 'bg-emerald-500/15 text-emerald-400'
+                                    : pay.status === 'REJECTED'
+                                    ? 'bg-red-500/15 text-red-400'
+                                    : 'bg-[#C6FF00]/20 text-[#C6FF00]'
+                                }`}>
+                                  {pay.status}
+                                </span>
+                              </div>
+                              <div className="text-[10px] text-zinc-400">
+                                {pay.payment_type === 'INITIAL_REGISTRATION' ? 'Initial Advance' : 'Balance Clearance'}
+                              </div>
+                              <div className="flex items-center gap-1 text-[10px] text-zinc-300">
+                                <span className="truncate select-all" title={pay.transaction_id}>UTR: {pay.transaction_id}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopy(pay.transaction_id)}
+                                  className="p-0.5 hover:text-[#C6FF00] text-zinc-500 shrink-0"
+                                >
+                                  {copiedText === pay.transaction_id ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                </button>
+                              </div>
+                              <div className="text-[9px] text-zinc-500">
+                                {pay.created_at ? new Date(pay.created_at).toLocaleString() : ''}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         </div>,
