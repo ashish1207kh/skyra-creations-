@@ -88,9 +88,16 @@ export default function DynamicUpiPayment({
   const [copiedMobile, setCopiedMobile] = useState(false);
   const [copiedAmount, setCopiedAmount] = useState(false);
   const [downloadingQr, setDownloadingQr] = useState(false);
+  const [qrMode, setQrMode] = useState<'static' | 'dynamic'>('static');
   const [appOpenNotice, setAppOpenNotice] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const qrContainerRef = useRef<HTMLDivElement>(null);
+
+  // Detect Instagram / Facebook embedded browser (PhonePe/GPay aggressively flag deep-links launched from in-app browsers)
+  const isInAppBrowser = useMemo(() => {
+    if (typeof navigator === 'undefined') return false;
+    return /Instagram|FBAN|FBAV|FB_IAB|Line|Snapchat/i.test(navigator.userAgent);
+  }, []);
 
   useEffect(() => {
     if (isModalOpen) {
@@ -106,6 +113,7 @@ export default function DynamicUpiPayment({
   // Recipient details from server/owner configuration (STRICTLY PRESERVED)
   const upiId = paymentInfo?.upi_id || 'sri.469512-1@oksbi';
   const upiName = paymentInfo?.upi_name || 'B Sriram';
+  const staticQrUrl = paymentInfo?.qr_code_url || '/qr_code.png';
   const associatedMobile = paymentInfo?.associated_mobile || '9342049287';
 
   // Generate unique payment note reference for admin reconciliation
@@ -126,52 +134,85 @@ export default function DynamicUpiPayment({
     return `SKYRA CREATIONS ${tag}${reg}`.trim();
   }, [paymentType, registrationId]);
 
-  // Clean RFC-3986 (%20) NPCI P2P UPI query string (avoids '+' encoding and unsigned merchant 'tr'/'aid' rejections in PhonePe/Paytm/CRED/BHIM)
-  const upiQuery = useMemo(() => {
+  // Clean personal P2P UPI query (NO amount lock for app launch to avoid NPCI/PhonePe "declined for security reasons" error on personal VPAs)
+  const p2pSafeQuery = useMemo(() => {
+    return [
+      `pa=${encodeURIComponent(upiId)}`,
+      `pn=${encodeURIComponent('Mr Shriram B')}`,
+      `cu=INR`,
+    ].join('&');
+  }, [upiId]);
+
+  // Dynamic QR query (used only if user explicitly switches to Amount-Locked QR tab)
+  const dynamicUpiUri = useMemo(() => {
     const formattedAmount = Number(amount || 0).toFixed(2);
     const parts = [
       `pa=${encodeURIComponent(upiId)}`,
-      `pn=${encodeURIComponent(upiName)}`,
+      `pn=${encodeURIComponent('Mr Shriram B')}`,
       `am=${encodeURIComponent(formattedAmount)}`,
       `cu=INR`,
       `tn=${encodeURIComponent(paymentDescription)}`,
     ];
-    return parts.join('&');
-  }, [upiId, upiName, amount, paymentDescription]);
+    return `upi://pay?${parts.join('&')}`;
+  }, [upiId, amount, paymentDescription]);
 
-  const upiUri = useMemo(() => `upi://pay?${upiQuery}`, [upiQuery]);
+  const upiUri = useMemo(() => `upi://pay?${p2pSafeQuery}`, [p2pSafeQuery]);
 
-  // Deep-link intent handlers for specific apps (compatible with Android & iOS)
+  // Safe copy helper with fallback for iOS Instagram WebView
+  const copyTextSafely = (text: string) => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).catch(() => {});
+        return;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.left = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch {}
+  };
+
+  // App launcher: automatically copies UPI ID first and omits amount lock so PhonePe/GPay don't trigger P2P intent decline
   const handleLaunchUpi = (app: 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other') => {
+    copyTextSafely(upiId);
+    setCopiedUpi(true);
+    setTimeout(() => setCopiedUpi(false), 3000);
+
     const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
     let deepLink = upiUri;
     let appLabel = 'UPI App';
 
     if (app === 'gpay') {
       appLabel = 'Google Pay';
-      deepLink = `tez://upi/pay?${upiQuery}`;
+      deepLink = `tez://upi/pay?${p2pSafeQuery}`;
     } else if (app === 'phonepe') {
       appLabel = 'PhonePe';
       deepLink = isAndroid
-        ? `intent://pay?${upiQuery}#Intent;scheme=upi;package=com.phonepe.app;end`
-        : `phonepe://pay?${upiQuery}`;
+        ? `intent://pay?${p2pSafeQuery}#Intent;scheme=upi;package=com.phonepe.app;end`
+        : `phonepe://pay?${p2pSafeQuery}`;
     } else if (app === 'paytm') {
       appLabel = 'Paytm';
       deepLink = isAndroid
-        ? `intent://pay?${upiQuery}#Intent;scheme=upi;package=net.one97.paytm;end`
-        : `paytmmp://pay?${upiQuery}`;
+        ? `intent://pay?${p2pSafeQuery}#Intent;scheme=upi;package=net.one97.paytm;end`
+        : `paytmmp://pay?${p2pSafeQuery}`;
     } else if (app === 'bhim') {
       appLabel = 'BHIM';
       deepLink = isAndroid
-        ? `intent://pay?${upiQuery}#Intent;scheme=upi;package=in.org.npci.upiapp;end`
-        : `upi://pay?${upiQuery}`;
+        ? `intent://pay?${p2pSafeQuery}#Intent;scheme=upi;package=in.org.npci.upiapp;end`
+        : `upi://pay?${p2pSafeQuery}`;
     } else {
       appLabel = 'UPI App';
       deepLink = upiUri;
     }
 
     setAppOpenNotice(
-      `Opening ${appLabel} for ₹${amount.toLocaleString('en-IN')}. If your app shows a security warning or closes back to this page, tap "SAVE QR IMAGE" above and choose "Upload from Gallery" inside ${appLabel}, OR pay directly to UPI ID ${upiId} / mobile ${associatedMobile}.`
+      `UPI ID "${upiId}" copied! Opening ${appLabel}. If ${appLabel} shows "declined for security reasons", tap Dismiss → choose "To Mobile Number" (${associatedMobile}) or "To UPI ID" (paste ${upiId}) → enter ₹${amount.toLocaleString('en-IN')}.`
     );
 
     const link = document.createElement('a');
@@ -183,91 +224,107 @@ export default function DynamicUpiPayment({
   };
 
   const handleCopyUpi = () => {
-    navigator.clipboard.writeText(upiId);
+    copyTextSafely(upiId);
     setCopiedUpi(true);
     setTimeout(() => setCopiedUpi(false), 2500);
   };
 
   const handleCopyMobile = () => {
-    navigator.clipboard.writeText(associatedMobile);
+    copyTextSafely(associatedMobile);
     setCopiedMobile(true);
     setTimeout(() => setCopiedMobile(false), 2500);
   };
 
   const handleCopyAmount = () => {
-    navigator.clipboard.writeText(String(amount));
+    copyTextSafely(String(amount));
     setCopiedAmount(true);
     setTimeout(() => setCopiedAmount(false), 2500);
   };
 
-  // Export crisp high-contrast PNG QR card so mobile users can "Scan from Gallery" inside GPay/PhonePe/Paytm
+  // Export crisp high-contrast PNG QR card (uses official GPay static QR by default so gallery scan never triggers P2P amount decline)
   const handleDownloadQrPng = () => {
-    const svgEl = qrContainerRef.current?.querySelector('svg');
-    if (!svgEl) return;
     setDownloadingQr(true);
 
+    const renderCard = (imgSource: HTMLImageElement, cleanup?: () => void) => {
+      const canvas = document.createElement('canvas');
+      const width = 720;
+      const height = 900;
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, width, height);
+
+        ctx.fillStyle = '#0B0C10';
+        ctx.fillRect(0, 0, width, 118);
+
+        ctx.fillStyle = '#C6FF00';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('SKYRA CREATIONS — OFFICIAL UPI QR', width / 2, 52);
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = '600 22px monospace';
+        ctx.fillText(`ENTER AMOUNT: Rs. ${Number(amount).toLocaleString('en-IN')}`, width / 2, 92);
+
+        ctx.drawImage(imgSource, 110, 152, 500, 500);
+
+        ctx.fillStyle = '#111827';
+        ctx.font = 'bold 26px sans-serif';
+        ctx.fillText(`Payee: ${upiName} (Mr Shriram B)`, width / 2, 705);
+
+        ctx.fillStyle = '#1F2937';
+        ctx.font = 'bold 24px monospace';
+        ctx.fillText(upiId, width / 2, 748);
+
+        ctx.fillStyle = '#047857';
+        ctx.font = 'bold 21px monospace';
+        ctx.fillText(`Mobile / UPI No: +91 ${associatedMobile}`, width / 2, 788);
+
+        ctx.fillStyle = '#4B5563';
+        ctx.font = '19px sans-serif';
+        ctx.fillText('GPay / PhonePe / Paytm -> Scan QR -> Upload from Gallery', width / 2, 842);
+
+        const pngUrl = canvas.toDataURL('image/png');
+        const dlLink = document.createElement('a');
+        dlLink.href = pngUrl;
+        dlLink.download = `Skyra-Official-UPI-QR-Rs${amount}.png`;
+        document.body.appendChild(dlLink);
+        dlLink.click();
+        document.body.removeChild(dlLink);
+      }
+      if (cleanup) cleanup();
+      setDownloadingQr(false);
+    };
+
     try {
-      const serializer = new XMLSerializer();
-      const svgStr = serializer.serializeToString(svgEl);
-      const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
-      const url = URL.createObjectURL(svgBlob);
-      const img = new Image();
-
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        const width = 720;
-        const height = 880;
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, width, height);
-
-          ctx.fillStyle = '#0B0C10';
-          ctx.fillRect(0, 0, width, 110);
-
-          ctx.fillStyle = '#C6FF00';
-          ctx.font = 'bold 28px sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillText('SKYRA CREATIONS — OFFICIAL UPI QR', width / 2, 52);
-
-          ctx.fillStyle = '#FFFFFF';
-          ctx.font = '600 22px monospace';
-          ctx.fillText(`PAYABLE: Rs. ${Number(amount).toLocaleString('en-IN')}`, width / 2, 90);
-
-          ctx.drawImage(img, 110, 150, 500, 500);
-
-          ctx.fillStyle = '#111827';
-          ctx.font = 'bold 26px sans-serif';
-          ctx.fillText(`Payee: ${upiName}`, width / 2, 705);
-
-          ctx.fillStyle = '#374151';
-          ctx.font = 'bold 24px monospace';
-          ctx.fillText(upiId, width / 2, 750);
-
-          ctx.fillStyle = '#4B5563';
-          ctx.font = '20px sans-serif';
-          ctx.fillText('Open GPay / PhonePe / Paytm -> Scan QR -> Upload from Gallery', width / 2, 815);
-
-          const pngUrl = canvas.toDataURL('image/png');
-          const dlLink = document.createElement('a');
-          dlLink.href = pngUrl;
-          dlLink.download = `Skyra-UPI-QR-Rs${amount}.png`;
-          document.body.appendChild(dlLink);
-          dlLink.click();
-          document.body.removeChild(dlLink);
+      if (qrMode === 'static') {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => renderCard(img);
+        img.onerror = () => {
+          setDownloadingQr(false);
+        };
+        img.src = staticQrUrl;
+      } else {
+        const svgEl = qrContainerRef.current?.querySelector('svg');
+        if (!svgEl) {
+          setDownloadingQr(false);
+          return;
         }
-        URL.revokeObjectURL(url);
-        setDownloadingQr(false);
-      };
-
-      img.onerror = () => {
-        URL.revokeObjectURL(url);
-        setDownloadingQr(false);
-      };
-
-      img.src = url;
+        const serializer = new XMLSerializer();
+        const svgStr = serializer.serializeToString(svgEl);
+        const svgBlob = new Blob([svgStr], { type: 'image/svg+xml;charset=utf-8' });
+        const url = URL.createObjectURL(svgBlob);
+        const img = new Image();
+        img.onload = () => renderCard(img, () => URL.revokeObjectURL(url));
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          setDownloadingQr(false);
+        };
+        img.src = url;
+      }
     } catch {
       setDownloadingQr(false);
     }
@@ -275,9 +332,81 @@ export default function DynamicUpiPayment({
 
   const paymentButtons = (
     <div className="space-y-3">
-      <div className="flex items-center justify-between font-mono-editorial text-[10px] tracking-widest text-[#BFC3C7]">
-        <span>INSTANT 1-TAP CHECKOUT</span>
-        <span className="text-[#C6FF00]">NPCI UPI INTENT</span>
+      {/* Primary Always-Works Notice (Directly solves PhonePe "declined for security reasons" error) */}
+      <div className="p-3.5 sm:p-4 rounded-sm bg-emerald-950/35 border border-emerald-500/40 text-xs text-emerald-100 space-y-2.5">
+        <div className="flex items-center justify-between flex-wrap gap-1.5">
+          <span className="font-mono-editorial text-[10px] font-bold text-emerald-300 uppercase tracking-wider flex items-center space-x-1.5">
+            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+            <span>ZERO-DECLINE METHOD (RECOMMENDED FOR PHONEPE &amp; GPAY)</span>
+          </span>
+          <span className="px-2 py-0.5 rounded-sm bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono text-[9px] font-bold">
+            100% WORKS
+          </span>
+        </div>
+        <p className="font-light leading-relaxed text-[11px] sm:text-xs text-zinc-200">
+          If your UPI app shows <strong className="text-amber-300">&ldquo;Your payment is declined for security reasons&rdquo;</strong>, that is a PhonePe/NPCI security block on direct website links to personal accounts. Simply pay directly inside your app using <strong className="text-white">any one</strong> of these 3 methods:
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-0.5">
+          <button
+            type="button"
+            onClick={handleCopyMobile}
+            className="px-3 py-2.5 rounded-sm bg-[#080808] hover:bg-emerald-950/60 border border-emerald-500/40 text-left transition-colors"
+          >
+            <span className="font-mono-editorial text-[9px] text-emerald-400 block uppercase font-bold">
+              {copiedMobile ? '✓ MOBILE COPIED' : '1. PAY BY MOBILE NO'}
+            </span>
+            <span className="font-mono text-xs sm:text-sm font-bold text-white flex items-center justify-between mt-0.5">
+              <span>{associatedMobile}</span>
+              {copiedMobile ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-zinc-400" />}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopyUpi}
+            className="px-3 py-2.5 rounded-sm bg-[#080808] hover:bg-emerald-950/60 border border-[#C6FF00]/40 text-left transition-colors"
+          >
+            <span className="font-mono-editorial text-[9px] text-[#C6FF00] block uppercase font-bold">
+              {copiedUpi ? '✓ UPI ID COPIED' : '2. PAY BY UPI ID'}
+            </span>
+            <span className="font-mono text-xs font-bold text-white flex items-center justify-between mt-0.5 gap-1">
+              <span className="truncate">{upiId}</span>
+              {copiedUpi ? <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" /> : <Copy className="w-3.5 h-3.5 text-zinc-400 shrink-0" />}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCopyAmount}
+            className="px-3 py-2.5 rounded-sm bg-[#080808] hover:bg-white/10 border border-white/20 text-left transition-colors"
+          >
+            <span className="font-mono-editorial text-[9px] text-zinc-400 block uppercase font-bold">
+              {copiedAmount ? '✓ AMOUNT COPIED' : '3. ENTER EXACT AMOUNT'}
+            </span>
+            <span className="font-mono text-xs sm:text-sm font-bold text-[#C6FF00] flex items-center justify-between mt-0.5">
+              <span>₹{amount.toLocaleString('en-IN')}</span>
+              {copiedAmount ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-zinc-400" />}
+            </span>
+          </button>
+        </div>
+        <p className="text-[10px] font-mono text-emerald-200/90 pt-0.5">
+          Verify payee name shows <strong>Mr Shriram B</strong> (or <strong>B Sriram</strong>) before entering your UPI PIN.
+        </p>
+      </div>
+
+      {/* Instagram / In-App Browser Notice */}
+      {isInAppBrowser && (
+        <div className="p-3 rounded-sm bg-amber-950/40 border border-amber-500/40 text-[11px] text-amber-200 flex items-start space-x-2.5">
+          <Smartphone className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+          <p className="leading-relaxed">
+            <strong className="text-amber-300">Opened inside Instagram browser?</strong> PhonePe/GPay often decline direct app links from Instagram. Use <strong className="text-white">Copy Mobile No / Copy UPI ID</strong> above, take a screenshot of the QR, or tap <strong className="text-white">⋯ → Open in Safari / Chrome</strong>.
+          </p>
+        </div>
+      )}
+
+      <div className="flex items-center justify-between font-mono-editorial text-[10px] tracking-widest text-[#BFC3C7] pt-1">
+        <span>OPTIONAL: QUICK-OPEN UPI APP</span>
+        <span className="text-zinc-400">AUTO-COPIES UPI ID</span>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
         {/* 1. Google Pay */}
@@ -343,46 +472,6 @@ export default function DynamicUpiPayment({
           </div>
         </motion.div>
       )}
-
-      {/* Reliable Mobile Fallback Instructions (Prevents UPI browser-intent blocks on personal VPAs) */}
-      <div className="p-3.5 rounded-sm bg-[#12141a] border border-amber-500/25 text-[11px] text-zinc-300 space-y-2">
-        <div className="flex items-center justify-between flex-wrap gap-1">
-          <span className="font-mono-editorial text-[10px] font-bold text-amber-300 uppercase tracking-wider flex items-center space-x-1.5">
-            <Smartphone className="w-3.5 h-3.5 text-amber-300" />
-            <span>IF UPI APP WARNS OR RETURNS WITHOUT PAYING</span>
-          </span>
-          <span className="font-mono-editorial text-[9px] text-zinc-400">2-SECOND ALTERNATIVE</span>
-        </div>
-        <p className="font-light leading-relaxed text-zinc-300">
-          Some banks/UPI apps block direct browser deep-links on the same phone. If that happens, tap <strong className="text-white">SAVE QR IMAGE</strong> and choose <strong className="text-[#C6FF00]">"Upload from Gallery"</strong> inside GPay / PhonePe / Paytm, or copy the UPI ID / Mobile below and pay manually:
-        </p>
-        <div className="flex flex-wrap gap-2 pt-0.5">
-          <button
-            type="button"
-            onClick={handleCopyUpi}
-            className="px-2.5 py-1.5 rounded-sm bg-white/5 hover:bg-white/10 border border-white/15 text-[10px] font-mono text-[#C6FF00] inline-flex items-center space-x-1.5"
-          >
-            {copiedUpi ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-            <span>{copiedUpi ? 'COPIED UPI ID' : `COPY UPI: ${upiId}`}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleCopyMobile}
-            className="px-2.5 py-1.5 rounded-sm bg-white/5 hover:bg-white/10 border border-white/15 text-[10px] font-mono text-white inline-flex items-center space-x-1.5"
-          >
-            {copiedMobile ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-            <span>{copiedMobile ? 'COPIED MOBILE' : `COPY NO: ${associatedMobile}`}</span>
-          </button>
-          <button
-            type="button"
-            onClick={handleCopyAmount}
-            className="px-2.5 py-1.5 rounded-sm bg-white/5 hover:bg-white/10 border border-white/15 text-[10px] font-mono text-zinc-200 inline-flex items-center space-x-1.5"
-          >
-            {copiedAmount ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-            <span>{copiedAmount ? 'COPIED AMOUNT' : `AMOUNT: ₹${amount}`}</span>
-          </button>
-        </div>
-      </div>
     </div>
   );
 
@@ -436,7 +525,7 @@ export default function DynamicUpiPayment({
                 </span>
               </div>
               <span className="text-xs text-zinc-400 block mt-0.5 font-light">
-                Founder &amp; CEO, SKYRA CREATIONS
+                Shows as <strong className="text-zinc-200 font-medium">Mr Shriram B</strong> in PhonePe / GPay · Founder &amp; CEO, SKYRA CREATIONS
               </span>
             </div>
 
@@ -487,25 +576,58 @@ export default function DynamicUpiPayment({
           </div>
         </div>
 
-        {/* Right Column: Fresh Dynamic QR Code + Download PNG */}
+        {/* Right Column: Official Safe Static QR (Default) or Amount-Locked Dynamic QR */}
         <div className="flex flex-col items-center justify-center bg-[#12141a] border border-white/10 rounded-sm p-6 text-center shadow-inner">
-          <div className="font-mono-editorial text-[11px] font-bold text-[#C6FF00] uppercase tracking-widest mb-2 flex items-center space-x-1.5">
-            <QrCode className="w-4 h-4" />
-            <span>DYNAMIC QR (₹{amount.toLocaleString('en-IN')})</span>
+          <div className="inline-flex items-center rounded-sm border border-white/15 bg-[#080808] p-0.5 mb-3 text-[9px] font-mono-editorial font-bold">
+            <button
+              type="button"
+              onClick={() => setQrMode('static')}
+              className={`px-2.5 py-1 rounded-sm transition-colors ${
+                qrMode === 'static' ? 'bg-emerald-500 text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              OFFICIAL QR (SAFE)
+            </button>
+            <button
+              type="button"
+              onClick={() => setQrMode('dynamic')}
+              className={`px-2.5 py-1 rounded-sm transition-colors ${
+                qrMode === 'dynamic' ? 'bg-[#C6FF00] text-black' : 'text-zinc-400 hover:text-white'
+              }`}
+            >
+              AMOUNT-LOCKED QR
+            </button>
           </div>
-          <p className="text-[11px] text-zinc-400 mb-4 font-light">
-            Pre-configured with payee <strong className="text-white font-medium">{upiName}</strong> and exact amount.
+
+          <div className="font-mono-editorial text-[11px] font-bold text-[#C6FF00] uppercase tracking-widest mb-1.5 flex items-center space-x-1.5">
+            <QrCode className="w-4 h-4" />
+            <span>{qrMode === 'static' ? 'OFFICIAL STATIC QR' : `DYNAMIC QR (₹${amount.toLocaleString('en-IN')})`}</span>
+          </div>
+          <p className="text-[11px] text-zinc-400 mb-4 font-light max-w-xs">
+            {qrMode === 'static' ? (
+              <>Zero-decline QR for <strong className="text-white font-medium">Mr Shriram B</strong>. Scan &amp; enter <strong className="text-[#C6FF00]">₹{amount.toLocaleString('en-IN')}</strong>.</>
+            ) : (
+              <>Pre-filled with <strong className="text-white font-medium">Mr Shriram B</strong> and ₹{amount.toLocaleString('en-IN')}. If declined, switch to Official QR.</>
+            )}
           </p>
 
-          {/* Dynamic QR Code Render */}
-          <div ref={qrContainerRef} className="bg-white p-4 rounded-sm shadow-2xl border-2 border-white/20">
-            <QRCodeSVG
-              value={upiUri}
-              size={180}
-              level="H"
-              includeMargin={false}
-              className="mx-auto"
-            />
+          {/* QR Code Render */}
+          <div ref={qrContainerRef} className="bg-white p-3.5 rounded-sm shadow-2xl border-2 border-white/20">
+            {qrMode === 'static' ? (
+              <img
+                src={staticQrUrl}
+                alt={`Official Skyra Creations UPI QR for ${upiId}`}
+                className="w-[180px] h-[180px] object-contain mx-auto"
+              />
+            ) : (
+              <QRCodeSVG
+                value={dynamicUpiUri}
+                size={180}
+                level="H"
+                includeMargin={false}
+                className="mx-auto"
+              />
+            )}
           </div>
 
           <button
@@ -517,6 +639,9 @@ export default function DynamicUpiPayment({
             <Download className="w-3.5 h-3.5" />
             <span>{downloadingQr ? 'SAVING QR...' : 'SAVE QR IMAGE (FOR GALLERY SCAN)'}</span>
           </button>
+          <p className="text-[10px] text-zinc-500 mt-1.5 font-mono-editorial">
+            iPhone / Instagram: long-press QR image or take a screenshot
+          </p>
 
           <div className="mt-3.5 text-[11px] text-zinc-400 space-y-1.5">
             <span className="block text-white font-mono-editorial text-xs font-semibold">SCAN WITH ANY UPI APP</span>
@@ -590,14 +715,22 @@ export default function DynamicUpiPayment({
                 </div>
               </div>
 
-              {/* Dynamic QR in Modal */}
+              {/* QR in Modal (Uses official safe static QR by default) */}
               <div className="bg-white p-3 sm:p-4 rounded-sm shadow-xl w-fit mx-auto mb-3 border-2 border-white/20">
-                <QRCodeSVG
-                  value={upiUri}
-                  size={165}
-                  level="H"
-                  includeMargin={false}
-                />
+                {qrMode === 'static' ? (
+                  <img
+                    src={staticQrUrl}
+                    alt={`Official Skyra Creations UPI QR for ${upiId}`}
+                    className="w-[165px] h-[165px] object-contain"
+                  />
+                ) : (
+                  <QRCodeSVG
+                    value={dynamicUpiUri}
+                    size={165}
+                    level="H"
+                    includeMargin={false}
+                  />
+                )}
               </div>
 
               <div className="text-center mb-3">
