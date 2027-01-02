@@ -89,9 +89,19 @@ export default function DynamicUpiPayment({
   const [copiedAmount, setCopiedAmount] = useState(false);
   const [downloadingQr, setDownloadingQr] = useState(false);
   const [qrMode, setQrMode] = useState<'static' | 'dynamic'>('static');
+  const [selectedApp, setSelectedApp] = useState<{
+    id: 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other';
+    label: string;
+    androidPackage?: string;
+  } | null>(null);
   const [appOpenNotice, setAppOpenNotice] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const qrContainerRef = useRef<HTMLDivElement>(null);
+
+  const isAndroidDevice = useMemo(() => {
+    if (typeof navigator === 'undefined') return false;
+    return /Android/i.test(navigator.userAgent);
+  }, []);
 
   // Detect Instagram / Facebook embedded browser (PhonePe/GPay aggressively flag deep-links launched from in-app browsers)
   const isInAppBrowser = useMemo(() => {
@@ -134,29 +144,44 @@ export default function DynamicUpiPayment({
     return `SKYRA CREATIONS ${tag}${reg}`.trim();
   }, [paymentType, registrationId]);
 
-  // Clean personal P2P UPI query (NO amount lock for app launch to avoid NPCI/PhonePe "declined for security reasons" error on personal VPAs)
-  const p2pSafeQuery = useMemo(() => {
-    return [
-      `pa=${encodeURIComponent(upiId)}`,
-      `pn=${encodeURIComponent('Mr Shriram B')}`,
-      `cu=INR`,
-    ].join('&');
-  }, [upiId]);
-
-  // Dynamic QR query (used only if user explicitly switches to Amount-Locked QR tab)
-  const dynamicUpiUri = useMemo(() => {
+  // Clean RFC-3986 (%20) UPI query string with exact pre-filled payment amount (NO unsigned 'tr'/'aid' merchant params)
+  const paymentQuery = useMemo(() => {
     const formattedAmount = Number(amount || 0).toFixed(2);
-    const parts = [
+    return [
       `pa=${encodeURIComponent(upiId)}`,
       `pn=${encodeURIComponent('Mr Shriram B')}`,
       `am=${encodeURIComponent(formattedAmount)}`,
       `cu=INR`,
       `tn=${encodeURIComponent(paymentDescription)}`,
-    ];
-    return `upi://pay?${parts.join('&')}`;
+    ].join('&');
   }, [upiId, amount, paymentDescription]);
 
-  const upiUri = useMemo(() => `upi://pay?${p2pSafeQuery}`, [p2pSafeQuery]);
+  const dynamicUpiUri = useMemo(() => `upi://pay?${paymentQuery}`, [paymentQuery]);
+
+  // Platform-aware direct redirect URL with pre-filled exact amount (real <a href> preserves native OS gesture)
+  const getAppRedirectHref = (app: 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other'): string => {
+    const fallback = typeof window !== 'undefined' ? encodeURIComponent(window.location.href) : '';
+    const pkgMap: Partial<Record<'gpay' | 'phonepe' | 'paytm' | 'bhim', string>> = {
+      gpay: 'com.google.android.apps.nbu.paisa.user',
+      phonepe: 'com.phonepe.app',
+      paytm: 'net.one97.paytm',
+      bhim: 'in.org.npci.upiapp',
+    };
+
+    if (isAndroidDevice) {
+      const pkg = app === 'other' ? undefined : pkgMap[app];
+      if (pkg) {
+        return `intent://pay?${paymentQuery}#Intent;scheme=upi;package=${pkg};${fallback ? `S.browser_fallback_url=${fallback};` : ''}end`;
+      }
+      return `upi://pay?${paymentQuery}`;
+    }
+
+    if (app === 'gpay') return `tez://upi/pay?${paymentQuery}`;
+    if (app === 'phonepe') return `phonepe://pay?${paymentQuery}`;
+    if (app === 'paytm') return `paytmmp://pay?${paymentQuery}`;
+    if (app === 'bhim') return `bhim://upi/pay?${paymentQuery}`;
+    return `upi://pay?${paymentQuery}`;
+  };
 
   // Safe copy helper with fallback for iOS Instagram WebView
   const copyTextSafely = (text: string) => {
@@ -178,49 +203,25 @@ export default function DynamicUpiPayment({
     } catch {}
   };
 
-  // App launcher: automatically copies UPI ID first and omits amount lock so PhonePe/GPay don't trigger P2P intent decline
-  const handleLaunchUpi = (app: 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other') => {
+  // Triggered alongside native <a href> tap: pre-copies UPI ID & displays instant fallback if PhonePe/GPay declines P2P intent
+  const handleAppLinkClick = (app: 'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other') => {
     copyTextSafely(upiId);
     setCopiedUpi(true);
     setTimeout(() => setCopiedUpi(false), 3000);
 
-    const isAndroid = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
-    let deepLink = upiUri;
-    let appLabel = 'UPI App';
+    const labels: Record<'gpay' | 'phonepe' | 'paytm' | 'bhim' | 'other', string> = {
+      gpay: 'Google Pay',
+      phonepe: 'PhonePe',
+      paytm: 'Paytm',
+      bhim: 'BHIM UPI',
+      other: 'CRED / Bank UPI',
+    };
 
-    if (app === 'gpay') {
-      appLabel = 'Google Pay';
-      deepLink = `tez://upi/pay?${p2pSafeQuery}`;
-    } else if (app === 'phonepe') {
-      appLabel = 'PhonePe';
-      deepLink = isAndroid
-        ? `intent://pay?${p2pSafeQuery}#Intent;scheme=upi;package=com.phonepe.app;end`
-        : `phonepe://pay?${p2pSafeQuery}`;
-    } else if (app === 'paytm') {
-      appLabel = 'Paytm';
-      deepLink = isAndroid
-        ? `intent://pay?${p2pSafeQuery}#Intent;scheme=upi;package=net.one97.paytm;end`
-        : `paytmmp://pay?${p2pSafeQuery}`;
-    } else if (app === 'bhim') {
-      appLabel = 'BHIM';
-      deepLink = isAndroid
-        ? `intent://pay?${p2pSafeQuery}#Intent;scheme=upi;package=in.org.npci.upiapp;end`
-        : `upi://pay?${p2pSafeQuery}`;
-    } else {
-      appLabel = 'UPI App';
-      deepLink = upiUri;
-    }
-
+    const chosen = { id: app, label: labels[app] };
+    setSelectedApp(chosen);
     setAppOpenNotice(
-      `UPI ID "${upiId}" copied! Opening ${appLabel}. If ${appLabel} shows "declined for security reasons", tap Dismiss → choose "To Mobile Number" (${associatedMobile}) or "To UPI ID" (paste ${upiId}) → enter ₹${amount.toLocaleString('en-IN')}.`
+      `Redirecting to ${chosen.label} with ₹${amount.toLocaleString('en-IN')} pre-filled. UPI ID "${upiId}" is also copied as backup.`
     );
-
-    const link = document.createElement('a');
-    link.href = deepLink;
-    link.style.display = 'none';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
   };
 
   const handleCopyUpi = () => {
@@ -405,70 +406,136 @@ export default function DynamicUpiPayment({
       )}
 
       <div className="flex items-center justify-between font-mono-editorial text-[10px] tracking-widest text-[#BFC3C7] pt-1">
-        <span>OPTIONAL: QUICK-OPEN UPI APP</span>
-        <span className="text-zinc-400">AUTO-COPIES UPI ID</span>
+        <span>INSTANT 1-TAP APP REDIRECT</span>
+        <span className="text-[#C6FF00]">PRE-FILLED ₹{amount.toLocaleString('en-IN')}</span>
       </div>
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
         {/* 1. Google Pay */}
-        <button
-          type="button"
-          onClick={() => handleLaunchUpi('gpay')}
-          className="flex items-center justify-center space-x-2 py-3 px-3 rounded-sm bg-[#12141a] hover:bg-[#1a1c24] border border-white/10 hover:border-white/30 text-white text-xs font-medium transition-all group active:scale-98 shadow-sm"
+        <a
+          href={getAppRedirectHref('gpay')}
+          onClick={() => handleAppLinkClick('gpay')}
+          className={`flex items-center justify-center space-x-2 py-3 px-3 rounded-sm border text-white text-xs font-medium transition-all group active:scale-98 shadow-sm ${
+            selectedApp?.id === 'gpay'
+              ? 'bg-[#C6FF00]/15 border-[#C6FF00]'
+              : 'bg-[#12141a] hover:bg-[#1a1c24] border-white/10 hover:border-white/30'
+          }`}
         >
           <GooglePayIcon className="h-5 w-auto shrink-0" />
           <span className="font-mono-editorial text-[11px] font-bold">Google Pay</span>
-        </button>
+        </a>
 
         {/* 2. PhonePe */}
-        <button
-          type="button"
-          onClick={() => handleLaunchUpi('phonepe')}
-          className="flex items-center justify-center space-x-2 py-3 px-3 rounded-sm bg-[#12141a] hover:bg-[#1a1c24] border border-white/10 hover:border-purple-500/40 text-white text-xs font-medium transition-all group active:scale-98 shadow-sm"
+        <a
+          href={getAppRedirectHref('phonepe')}
+          onClick={() => handleAppLinkClick('phonepe')}
+          className={`flex items-center justify-center space-x-2 py-3 px-3 rounded-sm border text-white text-xs font-medium transition-all group active:scale-98 shadow-sm ${
+            selectedApp?.id === 'phonepe'
+              ? 'bg-purple-500/20 border-purple-400'
+              : 'bg-[#12141a] hover:bg-[#1a1c24] border-white/10 hover:border-purple-500/40'
+          }`}
         >
           <PhonePeIcon className="h-5 w-auto shrink-0 rounded-full" />
           <span className="font-mono-editorial text-[11px] font-bold">PhonePe</span>
-        </button>
+        </a>
 
         {/* 3. Paytm */}
-        <button
-          type="button"
-          onClick={() => handleLaunchUpi('paytm')}
-          className="flex items-center justify-center space-x-2 py-3 px-3 rounded-sm bg-[#12141a] hover:bg-[#1a1c24] border border-white/10 hover:border-cyan-400/40 text-white text-xs font-medium transition-all group active:scale-98 shadow-sm"
+        <a
+          href={getAppRedirectHref('paytm')}
+          onClick={() => handleAppLinkClick('paytm')}
+          className={`flex items-center justify-center space-x-2 py-3 px-3 rounded-sm border text-white text-xs font-medium transition-all group active:scale-98 shadow-sm ${
+            selectedApp?.id === 'paytm'
+              ? 'bg-cyan-500/20 border-cyan-400'
+              : 'bg-[#12141a] hover:bg-[#1a1c24] border-white/10 hover:border-cyan-400/40'
+          }`}
         >
           <PaytmIcon className="h-4 w-auto shrink-0" />
           <span className="font-mono-editorial text-[11px] font-bold">Paytm</span>
-        </button>
+        </a>
 
         {/* 4. BHIM */}
-        <button
-          type="button"
-          onClick={() => handleLaunchUpi('bhim')}
-          className="flex items-center justify-center space-x-2 py-3 px-3 rounded-sm bg-[#12141a] hover:bg-[#1a1c24] border border-white/10 hover:border-emerald-400/40 text-white text-xs font-medium transition-all group active:scale-98 shadow-sm"
+        <a
+          href={getAppRedirectHref('bhim')}
+          onClick={() => handleAppLinkClick('bhim')}
+          className={`flex items-center justify-center space-x-2 py-3 px-3 rounded-sm border text-white text-xs font-medium transition-all group active:scale-98 shadow-sm ${
+            selectedApp?.id === 'bhim'
+              ? 'bg-emerald-500/20 border-emerald-400'
+              : 'bg-[#12141a] hover:bg-[#1a1c24] border-white/10 hover:border-emerald-400/40'
+          }`}
         >
           <BhimIcon className="h-4 w-auto shrink-0" />
           <span className="font-mono-editorial text-[11px] font-bold">BHIM UPI</span>
-        </button>
+        </a>
 
         {/* 5. Other UPI Apps */}
-        <button
-          type="button"
-          onClick={() => handleLaunchUpi('other')}
-          className="col-span-2 sm:col-span-2 flex items-center justify-center space-x-2.5 py-3 px-3 rounded-sm bg-[#C6FF00]/10 hover:bg-[#C6FF00]/15 border border-[#C6FF00]/40 text-[#C6FF00] text-xs font-semibold transition-all active:scale-98"
+        <a
+          href={getAppRedirectHref('other')}
+          onClick={() => handleAppLinkClick('other')}
+          className={`col-span-2 sm:col-span-2 flex items-center justify-center space-x-2.5 py-3 px-3 rounded-sm border text-[#C6FF00] text-xs font-semibold transition-all active:scale-98 ${
+            selectedApp?.id === 'other'
+              ? 'bg-[#C6FF00]/20 border-[#C6FF00]'
+              : 'bg-[#C6FF00]/10 hover:bg-[#C6FF00]/15 border-[#C6FF00]/40'
+          }`}
         >
           <UpiBrandIcon className="w-5 h-5 shrink-0" />
           <span className="font-mono-editorial text-[11px] tracking-wide font-bold">Cred / Any Bank UPI</span>
-        </button>
+        </a>
       </div>
 
-      {appOpenNotice && (
-        <motion.div 
+      {selectedApp && (
+        <motion.div
           initial={{ opacity: 0, y: -6 }}
           animate={{ opacity: 1, y: 0 }}
-          className="p-3.5 bg-blue-950/50 border border-blue-400/40 rounded-sm text-xs text-blue-200 flex items-start space-x-2.5 mt-2"
+          className="p-4 bg-[#0d1412] border border-[#C6FF00]/40 rounded-sm text-xs text-zinc-200 space-y-2.5 mt-2"
         >
-          <AlertCircle className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
-          <div className="space-y-1.5 leading-relaxed">
-            <p>{appOpenNotice}</p>
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center space-x-2">
+              <AlertCircle className="w-4 h-4 text-[#C6FF00] shrink-0" />
+              <span className="font-mono-editorial text-[11px] font-bold text-[#C6FF00] uppercase">
+                {appOpenNotice || `Opening ${selectedApp.label} for ₹${amount.toLocaleString('en-IN')}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedApp(null);
+                setAppOpenNotice(null);
+              }}
+              className="text-zinc-500 hover:text-white p-0.5"
+              title="Dismiss"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <p className="text-[11px] text-zinc-300 font-light leading-relaxed">
+            If <strong className="text-white">{selectedApp.label}</strong> shows <strong className="text-amber-300">&ldquo;declined for security reasons&rdquo;</strong> or doesn&apos;t open, pay manually with the buttons below — <code className="px-1 py-0.5 bg-black/70 border border-white/15 rounded-sm text-[#C6FF00] font-mono text-[10px]">{upiId}</code> is already copied:
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={handleCopyUpi}
+              className="px-3 py-1.5 rounded-sm bg-white/10 hover:bg-white/20 border border-white/15 text-[10px] font-mono text-[#C6FF00] inline-flex items-center space-x-1.5"
+            >
+              {copiedUpi ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedUpi ? 'COPIED UPI' : 'COPY UPI ID'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleCopyMobile}
+              className="px-3 py-1.5 rounded-sm bg-white/10 hover:bg-white/20 border border-white/15 text-[10px] font-mono text-white inline-flex items-center space-x-1.5"
+            >
+              {copiedMobile ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              <span>{copiedMobile ? 'COPIED NO' : `MOBILE: ${associatedMobile}`}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadQrPng}
+              className="px-3 py-1.5 rounded-sm bg-white/10 hover:bg-white/20 border border-white/15 text-[10px] font-mono text-zinc-200 inline-flex items-center space-x-1.5"
+            >
+              <Download className="w-3 h-3" />
+              <span>SAVE QR</span>
+            </button>
           </div>
         </motion.div>
       )}
